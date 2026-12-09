@@ -96,10 +96,11 @@ enum FSeg:
     Lit(text: str)
     Part(e: Expr, spec: Option[str])
 
-# A call argument: `x`, `ref x` or `name=x`.
+# A call argument: `x`, `ref x`, `name=x`, or `..base` (struct update).
 struct Arg:
     by_ref: bool
     name: Option[(str, Span)]
+    is_spread: bool
     expr: Expr
 
 enum CompKind:
@@ -107,6 +108,8 @@ enum CompKind:
     List
     # `sum(x for x in xs)`
     Gen
+    # `{k: v for ...}`
+    Map
 
 struct Expr:
     kind: ExprKind
@@ -160,6 +163,8 @@ struct Unpack:
 
 struct Comp:
     kind: CompKind
+    # `{key: body for ...}` when `kind == CompKind.Map`
+    key: Option[Expr]
     body: Expr
     name: str
     name_span: Span
@@ -187,6 +192,8 @@ enum ExprKind:
     Compare(first: Expr, rest: [(CmpOp, Expr)])
     # `a if cond else b`
     IfElse(cond: Expr, then: Expr, els: Expr)
+    # `match scrut: case ...` as an expression
+    Match(scrut: Expr, cases: [Case])
     Call(callee: Expr, args: [Arg])
     MethodCall(recv: Expr, name: str, name_span: Span, args: [Arg])
     Field(e: Expr, name: str, name_span: Span)
@@ -285,6 +292,8 @@ struct Block:
 enum StmtKind:
     # `is_ref`: `let r = ref x` makes `r` another name for the variable `x`
     Let(mutable: bool, pat: LetPat, ty: Option[TypeExpr], init: Expr, is_ref: bool)
+    # `let PAT = EXPR else: BLOCK`
+    LetElse(pat: Pattern, init: Expr, els: Block)
     # `op` is set for `+=` and the like
     Assign(target: Expr, op: Option[BinOp], value: Expr)
     ExprStmt(e: Expr)
@@ -320,6 +329,8 @@ struct Param:
     by_ref: bool
     # `mut x: T`: a local copy the function may change
     mutable: bool
+    # `x: T = expr`: default value when omitted at call sites
+    default: Option[Expr]
 
 # `effects m: none` or `effects m: files, console`: what module `m` (and
 # everything it calls) may do.
@@ -367,6 +378,8 @@ struct FieldDecl:
     name: str
     span: Span
     ty: TypeExpr
+    # optional default value on struct fields
+    default: Option[Expr]
 
 struct StructDecl:
     name: str
@@ -386,6 +399,12 @@ struct EnumDecl:
     span: Span
     tparams: [(str, Span)]
     variants: [VariantDecl]
+
+struct TypeAlias:
+    name: str
+    span: Span
+    tparams: [(str, Span)]
+    ty: TypeExpr
 
 struct ConstDecl:
     name: str
@@ -408,6 +427,7 @@ struct Module:
     fns: [FnDecl]
     structs: [StructDecl]
     enums: [EnumDecl]
+    aliases: [TypeAlias]
     consts: [ConstDecl]
     tests: [FnDecl]
 
@@ -482,6 +502,16 @@ fn children(e: Expr) -> [Expr]:
             return out
         case ExprKind.IfElse(c, t, f):
             return [c, t, f]
+        case ExprKind.Match(scrut, cases):
+            var out = [scrut]
+            for c in cases:
+                match c.guard:
+                    case Some(g):
+                        out.push(g)
+                    case None:
+                        pass
+                collect_block_exprs(c.body, ref out)
+            return out
         case ExprKind.Call(callee, args):
             var out = [callee]
             for a in args:
@@ -524,15 +554,66 @@ fn children(e: Expr) -> [Expr]:
                     out.push(f)
                 case None:
                     pass
+            match c.key:
+                case Some(k):
+                    out.push(k)
+                case None:
+                    pass
             out.push(c.body)
             return out
         case _:
             return []
 
 # The expressions directly in statement `s` (not inside its blocks).
+fn collect_block_exprs(b: Block, ref out: [Expr]):
+    for s in b.stmts:
+        out.extend(stmt_exprs(s))
+        for sb in stmt_blocks(s):
+            collect_block_exprs(sb, ref out)
+
+# The patterns without `|` that together match what `p` matches, in order.
+fn or_split_pat(p: Pattern) -> [Pattern]:
+    match p.kind:
+        case PatKind.Or(alts):
+            var out: [Pattern] = []
+            for a in alts:
+                out.extend(or_split_pat(a))
+            return out
+        case PatKind.Tuple(ps):
+            var out: [Pattern] = []
+            for elems in or_product_pat(ps):
+                var q = p
+                q.kind = PatKind.Tuple(elems)
+                out.push(q)
+            return out
+        case PatKind.Variant(_, _):
+            var out: [Pattern] = []
+            for fields in or_product_pat(p.fields):
+                var q = p
+                q.fields = fields
+                out.push(q)
+            return out
+        case _:
+            return [p]
+
+fn or_product_pat(ps: [Pattern]) -> [[Pattern]]:
+    var acc: [[Pattern]] = [[]]
+    for q in ps:
+        let qs = or_split_pat(q)
+        var next: [[Pattern]] = []
+        for pre in acc:
+            for x in qs:
+                var c = pre
+                c.push(x)
+                next.push(c)
+        acc = next
+    return acc
+
 fn stmt_exprs(s: Stmt) -> [Expr]:
     match s.kind:
         case StmtKind.Let(_, _, _, init, _):
+            return [init]
+        case StmtKind.LetElse(_, init, _):
             return [init]
         case StmtKind.Assign(t, _, v):
             return [t, v]
@@ -593,6 +674,8 @@ fn stmt_blocks(s: Stmt) -> [Block]:
             return [body]
         case StmtKind.Match(_, cases):
             return [c.body for c in cases]
+        case StmtKind.LetElse(_, _, els):
+            return [els]
         case _:
             return []
 

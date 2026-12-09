@@ -493,6 +493,12 @@ fn apply_stmt(ref s: Stmt, p: {(int, int, int, int): bool}):
                 apply_opt(ref cs[i].guard, p)
                 apply_block(ref cs[i].body, p)
             s.kind = StmtKind.Match(sc, cs)
+        case StmtKind.LetElse(pat, init, els):
+            var x = init
+            apply_expr(ref x, p)
+            var b = els
+            apply_block(ref b, p)
+            s.kind = StmtKind.LetElse(pat, x, b)
         case _:
             pass
 
@@ -585,7 +591,7 @@ fn apply_expr(ref e: Expr, p: {(int, int, int, int): bool}):
             apply_expr(ref f, p)
             e.kind = ExprKind.IfElse(c, t, f)
         case ExprKind.Call(callee, args):
-            if key(span, TAG_CONV) in p:
+            if key(span, TAG_CONV) in p or key(span, TAG_INDEX) in p:
                 e.checked = false
             var c = callee
             var a = args
@@ -648,8 +654,17 @@ fn apply_expr(ref e: Expr, p: {(int, int, int, int): bool}):
             var c2 = c
             apply_expr(ref c2.iter, p)
             apply_opt(ref c2.filter, p)
+            apply_opt(ref c2.key, p)
             apply_expr(ref c2.body, p)
             e.kind = ExprKind.Comp(c2)
+        case ExprKind.Match(scrut, cases):
+            var sc = scrut
+            apply_expr(ref sc, p)
+            var cs = cases
+            for i in 0..len(cs):
+                apply_opt(ref cs[i].guard, p)
+                apply_block(ref cs[i].body, p)
+            e.kind = ExprKind.Match(sc, cs)
         case _:
             pass
 
@@ -764,6 +779,9 @@ fn effs_expr(e: Expr, info: ProgramInfo, ref out: [Eff]):
             for i, a in enumerate(args):
                 if a.by_ref:
                     arg_eff(a.expr, callee, i, ref out)
+        case ExprKind.Match(_, cases):
+            for c in cases:
+                effs_block(c.body, info, ref out)
         case _:
             pass
     for c in children(e):
@@ -925,6 +943,8 @@ fn pure_expr(e: Expr) -> bool:
                     ok = false
         case ExprKind.Comp(c):
             ok = not c.par
+        case ExprKind.Match(_, _):
+            ok = false
         case _:
             pass
     if not ok:
@@ -1150,6 +1170,8 @@ enum D:
     Arr(c: int, len: Lin, elem: Ty)
     # `enumerate(xs)`: pairs of an index and the element there
     Enum(c: int, len: Lin, elem: Ty)
+    # `zip(xs, ys)`: pairs of elements at the same index
+    Zip(ca: int, la: Lin, ea: Ty, cb: int, lb: Lin, eb: Ty)
     Other
 
 # ================================================================ the symbolic executor
@@ -2923,7 +2945,20 @@ struct Vf:
     fn ctor(ref self, sid: int, args: [Arg], e: Expr) -> V:
         let fields = self.info.structs[sid].fields
         var vals: [V] = [V.Opaque] * len(fields)
-        for i, a in enumerate(args):
+        var start = 0
+        if len(args) > 0 and args[0].is_spread:
+            start = 1
+            let bv = self.eval(args[0].expr)
+            match bv:
+                case V.Agg(bs):
+                    for j in 0..min(len(bs), len(vals)):
+                        vals[j] = bs[j]
+                case _:
+                    for j, fd in enumerate(fields):
+                        vals[j] = self.fresh_val(fd.1, fd.0)
+                    self.assume_inv(sid, V.Agg(vals))
+        for i in start..len(args):
+            let a = args[i]
             let v = self.eval(a.expr)
             var idx = i
             match a.name:
@@ -3114,6 +3149,8 @@ struct Vf:
                 self.if_chain(branches, 0, els)
             case StmtKind.Match(scrut, cases):
                 self.match_stmt(scrut, cases)
+            case StmtKind.LetElse(pat, init, els):
+                self.let_else_stmt(pat, init, els)
             case StmtKind.While(cond, invariants, body):
                 self.while_loop(cond, invariants, body)
             case StmtKind.For(_, _, _, iter, invariants, body, is_par):
@@ -3624,6 +3661,148 @@ struct Vf:
                             pass
         self.resume(out)
 
+    fn let_else_stmt(ref self, pat: Pattern, init: Expr, els: Block):
+        let sv = self.eval(init)
+        if not self.live:
+            return
+        let k = len(self.st.facts)
+        let cur = self.cut(k).unwrap()
+        let hit = self.pat_cond(pat, sv)
+        # else branch: pattern didn't match (type-checked to diverge)
+        self.resume(Some(cur))
+        match hit:
+            case Some(h):
+                self.assume(h.not_())
+            case None:
+                pass
+        self.block(els)
+        let _ = self.cut(k)
+        # main path: pattern matched
+        self.resume(Some(cur))
+        match hit:
+            case Some(h):
+                self.assume(h)
+            case None:
+                pass
+        self.bind_pattern(pat, sv, init.ty)
+
+    fn meet_with_val(
+        ref self,
+        a0: Option[St],
+        va: V,
+        b0: Option[St],
+        vb: V,
+        ty: Ty,
+        name: str
+    ) -> (Option[St], V):
+        if a0.is_none():
+            return (b0, vb)
+        if b0.is_none():
+            return (a0, va)
+        let a = a0.unwrap()
+        let b = b0.unwrap()
+        let n0 = len(self.atom_names)
+        var (env, ea, eb, hull) = self.merge_env(a.env, b.env)
+        let nv = self.merge_val(va, vb, ty, name, ref ea, ref eb, ref hull)
+        var fa = a.facts
+        fa.extend(ea)
+        var fb = b.facts
+        fb.extend(eb)
+        var facts: [F] = []
+        let both = F.or_([F.and_(fa), F.and_(fb)])
+        if both.size() <= MERGE_MAX:
+            facts.push(both)
+        else:
+            for f in fa:
+                if f in fb:
+                    facts.push(f)
+            self.drop_from(n0)
+        facts.extend(hull)
+        return (Some(St(env=env, facts=facts)), nv)
+
+    fn match_expr(ref self, scrut: Expr, cases: [Case], e: Expr) -> V:
+        let sv = self.eval(scrut)
+        if not self.live:
+            return V.Opaque
+        let nm = self.name_of(e)
+        let k = len(self.st.facts)
+        var cur = self.cut(k).unwrap()
+        var out_st: Option[St] = None
+        var out_val = V.Opaque
+        for c in cases:
+            let hit = self.pat_cond(c.pat, sv)
+            self.resume(Some(cur))
+            match hit:
+                case Some(h):
+                    if h != F.True:
+                        self.st.facts.push(h)
+                case None:
+                    pass
+            self.bind_pattern(c.pat, sv, scrut.ty)
+            var gcond = F.True
+            var after_guard: Option[St] = None
+            match c.guard:
+                case Some(g):
+                    var gm: {int: int} = {}
+                    mods_expr(g, self.info, ref gm)
+                    gcond = self.cond(g)
+                    if len(gm) > 0 and self.live:
+                        after_guard = Some(St(env=self.st.env, facts=self.st.facts[k:]))
+                    self.assume(gcond)
+                case None:
+                    pass
+            var av = V.Opaque
+            var has_val = false
+            if len(c.body.stmts) > 0:
+                let n = len(c.body.stmts)
+                for i in 0..n - 1:
+                    self.stmt(c.body.stmts[i])
+                let last = c.body.stmts[n - 1]
+                match last.kind:
+                    case StmtKind.ExprStmt(tail):
+                        if tail.ty == Ty.Never:
+                            self.stmt(last)
+                        else:
+                            av = self.eval(tail)
+                            has_val = true
+                    case _:
+                        self.stmt(last)
+            let s = self.cut(k)
+            if s.is_some():
+                let v_arm = av if has_val else self.fresh_val(e.ty, nm)
+                let (ns, nv) = self.meet_with_val(out_st, out_val, s, v_arm, e.ty, nm)
+                out_st = ns
+                out_val = nv
+            match after_guard:
+                case Some(ag0):
+                    var miss = cur
+                    match hit:
+                        case Some(h):
+                            let nh = h.not_()
+                            if nh != F.True:
+                                miss.facts.push(nh)
+                        case None:
+                            pass
+                    var ag = ag0
+                    let ng = gcond.not_()
+                    if ng != F.True:
+                        ag.facts.push(ng)
+                    match self.meet_at(miss, ag, len(cur.facts)):
+                        case Some(m):
+                            cur = m
+                        case None:
+                            pass
+                case None:
+                    match hit:
+                        case Some(h):
+                            let n = F.and_([h, gcond]).not_()
+                            if n != F.True:
+                                cur.facts.push(n)
+                        case None:
+                            pass
+        self.resume(out_st)
+        return out_val if out_st.is_some() else V.Opaque
+
     # `meet` of two paths that also share their first `k` facts.
     fn meet_at(ref self, a: St, b: St, k0: int) -> Option[St]:
         let k = min(k0, min(len(a.facts), len(b.facts)))
@@ -3740,6 +3919,12 @@ struct Vf:
                             self.bind_pattern(p.fields[i], x, fts[i].1)
                     case None:
                         pass
+            case PatKind.Or(alts):
+                if len(alts) > 0:
+                    let av = (
+                        v if len(alts) == 1 else self.fresh_val(ty, split_ws(self.snippet(p.span)))
+                    )
+                    self.bind_pattern(alts[0], av, ty)
             case _:
                 pass
 
@@ -4071,6 +4256,23 @@ struct Vf:
                         case _:
                             pass
                     done = true
+            case (ExprKind.Call(_, zargs), CallRes.Builtin(Builtin.Zip)):
+                if len(zargs) == 2:
+                    let va = self.eval(zargs[0].expr)
+                    let vb = self.eval(zargs[1].expr)
+                    match (va, vb):
+                        case (V.Arr(ca, la), V.Arr(cb, lb)):
+                            dom = D.Zip(
+                                ca,
+                                la,
+                                zargs[0].expr.ty.elem(),
+                                cb,
+                                lb,
+                                zargs[1].expr.ty.elem()
+                            )
+                        case _:
+                            pass
+                    done = true
             case _:
                 pass
         if not done:
@@ -4226,6 +4428,23 @@ struct Vf:
                 let kx = self.fresh_nonneg(kn)
                 self.assume(F.lt(kx, l))
                 v = V.Agg([V.Int(kx), self.sel_named(c, kx, elem, xn)])
+            case D.Zip(ca, la, ea, cb, lb, eb):
+                var an = ""
+                var bn = ""
+                if len(body.stmts) > 0:
+                    match body.stmts[0].kind:
+                        case StmtKind.Let(_, LetPat.Tuple(names), _, _, _):
+                            if len(names) == 2:
+                                an = names[0].0
+                                bn = names[1].0
+                        case _:
+                            pass
+                let kx = self.fresh_nonneg("index of " + vname)
+                self.assume(F.lt(kx, la))
+                self.assume(F.lt(kx, lb))
+                let sa = self.sel_named(ca, kx, ea, an)
+                let sb = self.sel_named(cb, kx, eb, bn)
+                v = V.Agg([sa, sb])
             case D.Other:
                 v = self.fresh_val(vty, vname)
         self.bind(var_id, v)
@@ -5565,7 +5784,11 @@ struct Vf:
                 return self.agg(es)
             case ExprKind.Comp(c):
                 let l = self.comp(c, e.local)
+                if c.key.is_some():
+                    return V.Opaque
                 return V.Arr(self.fresh_content("[...]"), l)
+            case ExprKind.Match(scrut, cases):
+                return self.match_expr(scrut, cases, e)
             case _:
                 return V.Opaque
 
@@ -6059,6 +6282,32 @@ struct Vf:
                         extra.push(F.lt(i, hi))
                     v = V.Int(i)
                     done = true
+                elif c.iter.cres == CallRes.Builtin(Builtin.Zip) and len(args) == 2:
+                    let va = self.eval(args[0].expr)
+                    let vb = self.eval(args[1].expr)
+                    match (va, vb):
+                        case (V.Arr(ca, la), V.Arr(cb, lb)):
+                            let kx = self.fresh_nonneg("index of " + vname)
+                            extra.push(F.lt(kx, la))
+                            extra.push(F.lt(kx, lb))
+                            let ea = args[0].expr.ty.elem()
+                            let eb = args[1].expr.ty.elem()
+                            let sa = self.sel(ca, kx, ea)
+                            let sb = self.sel(cb, kx, eb)
+                            v = V.Agg([sa, sb])
+                            let ml = self.fresh_len("count")
+                            self.defs.push(
+                                F.or_(
+                                    [
+                                        F.and_([F.le(la, lb), F.equal(ml, la)]),
+                                        F.and_([F.lt(lb, la), F.equal(ml, lb)])
+                                    ]
+                                )
+                            )
+                            count = Some(ml)
+                        case _:
+                            v = self.fresh_val(vty, vname)
+                    done = true
             case _:
                 pass
         if not done:
@@ -6075,6 +6324,11 @@ struct Vf:
         # they change is unknown in each run and after the last
         var effs: [Eff] = []
         effs_expr(c.body, self.info, ref effs)
+        match c.key:
+            case Some(ke):
+                effs_expr(ke, self.info, ref effs)
+            case None:
+                pass
         match c.filter:
             case Some(fl):
                 effs_expr(fl, self.info, ref effs)
@@ -6088,9 +6342,19 @@ struct Vf:
             case Some(fl):
                 let fc = self.cond(fl)
                 let s2 = self.begin_assume(fc)
+                match c.key:
+                    case Some(ke):
+                        self.eval(ke)
+                    case None:
+                        pass
                 self.eval(c.body)
                 self.end_assume(s2)
             case None:
+                match c.key:
+                    case Some(ke):
+                        self.eval(ke)
+                    case None:
+                        pass
                 self.eval(c.body)
         self.end_assume(s)
         if len(effs) > 0 and head.is_some():
@@ -6612,6 +6876,61 @@ struct Vf:
                         pass
                 let z: i128 = 0
                 return V.Int(Lin.atom(self.new_atom(self.name_of(e), Some((z, w)))))
+            case Builtin.Num(NumM.ToLeBytes) | Builtin.Num(NumM.ToBeBytes):
+                var nb: i128 = 0
+                match recv:
+                    case Some(r):
+                        match r.ty:
+                            case Ty.Int(k):
+                                nb = i128(k.bits() / 8)
+                            case Ty.Float(f):
+                                nb = 4 if f == FloatTy.F32 else 8
+                            case _:
+                                pass
+                    case None:
+                        pass
+                if nb > 0:
+                    return V.Arr(self.fresh_content(self.name_of(e)), Lin.konst(nb))
+                return self.fresh_val(e.ty, self.name_of(e))
+            case Builtin.FromLeBytes | Builtin.FromBeBytes:
+                var nb: i128 = 0
+                match e.ty:
+                    case Ty.Int(k):
+                        nb = i128(k.bits() / 8)
+                    case Ty.Float(f):
+                        nb = 4 if f == FloatTy.F32 else 8
+                    case _:
+                        pass
+                if nb > 0 and len(vals) == 1:
+                    match vals[0]:
+                        case V.Arr(_, l):
+                            if not self.spec:
+                                self.implicit(
+                                    e.span,
+                                    TAG_INDEX,
+                                    F.equal(l, Lin.konst(nb)),
+                                    Check.ArrayLength.what()
+                                )
+                        case _:
+                            pass
+                return self.fresh_val(e.ty, self.name_of(e))
+            case Builtin.Zip:
+                if len(vals) == 2:
+                    match (vals[0], vals[1]):
+                        case (V.Arr(_, la), V.Arr(_, lb)):
+                            let ml = self.fresh_len(self.name_of(e))
+                            self.defs.push(
+                                F.or_(
+                                    [
+                                        F.and_([F.le(la, lb), F.equal(ml, la)]),
+                                        F.and_([F.lt(lb, la), F.equal(ml, lb)])
+                                    ]
+                                )
+                            )
+                            return V.Arr(self.fresh_content(self.name_of(e)), ml)
+                        case _:
+                            pass
+                return self.fresh_val(e.ty, self.name_of(e))
             case _:
                 return self.fresh_val(e.ty, self.name_of(e))
 
