@@ -7,7 +7,7 @@ from types import int_ty, float_ty, builtins, world_ops, os_ops, NumM, num_metho
 from ast import TypeExpr, ConstDecl, BinOp, CmpOp, UnOp, FSeg, Arg, CompKind, Comp, Expr, ExprKind, mk
 from ast import LetPat, Pattern, PatKind, Case, Stmt, StmtKind, Block, stmt, pattern
 from ast import children, left_chain, left_spine, stmt_exprs, stmt_blocks, local_of, lvalue_root, parse_fmt_spec
-from ast import Param, FnDecl, FieldDecl, StructDecl, EnumDecl, Module, Program, Import, module_name
+from ast import Param, FnDecl, FieldDecl, StructDecl, EnumDecl, TypeAlias, Module, Program, Import, module_name
 from info import StructInfo, InvRead, VariantInfo, EnumInfo, ParamSig, FnSig, ConstVal, ConstInfo, ProgramInfo
 from info import TryKind, try_kind, new_info, mangle_module, PRELUDE, RT, builtin_module
 import num
@@ -20,6 +20,7 @@ enum Item:
     Fn(id: int)
     Struct(id: int)
     Enum(id: int)
+    Alias(id: int)
     Const(id: int)
     Module(id: int)
     # generic templates
@@ -27,6 +28,13 @@ enum Item:
     GenFn(id: int)
     # variant of a prelude enum, named on its own: `Some`, `None`
     GenVariant(tid: int, vi: int)
+
+struct AliasDef:
+    name: str
+    module: int
+    tparams: [str]
+    ty: TypeExpr
+    span: Span
 
 struct ParCx:
     level: int
@@ -323,7 +331,13 @@ fn new_checker() -> Checker:
         ref_paths=[],
         failed_imports={},
         own_self=(-1, -1),
-        recv_text=""
+        recv_text="",
+        aliases=[],
+        alias_stack=[],
+        fn_tenvs={},
+        struct_tenvs={},
+        bad_defaults={},
+        default_stack=[]
     )
 
 struct Checker:
@@ -386,6 +400,17 @@ struct Checker:
     own_self: (int, int)
     # the receiver of the method call being checked, as written ("" if unknown)
     recv_text: str
+    # type aliases (`type Name[T] = ...`)
+    aliases: [AliasDef]
+    # aliases currently being expanded, for cycle detection
+    alias_stack: [int]
+    # type parameter bindings of instantiated generic functions/structs (for checking defaults)
+    fn_tenvs: {int: {str: Ty}}
+    struct_tenvs: {int: {str: Ty}}
+    # default expressions whose declaration check already failed
+    bad_defaults: {Span: bool}
+    # default expressions currently being expanded at a call site, for cycle detection
+    default_stack: [Span]
 
     fn err(ref self, d: Diag):
         self.diags.push(d)
@@ -478,6 +503,7 @@ struct Checker:
                         name=s.name,
                         module=mi,
                         fields=[],
+                        defaults=[],
                         methods={},
                         span=s.span,
                         c_name=f"{mm}__{s.name}",
@@ -559,6 +585,24 @@ struct Checker:
                                     f"method `{f.name}` is defined twice on `{sname}`"
                                 ).label(f.name_span, "duplicate method")
                             )
+            for al in m.aliases:
+                var seen_tp: [str] = []
+                var tnames: [str] = []
+                for tp, tsp in al.tparams:
+                    if tp in seen_tp:
+                        self.err(
+                            diag.error(
+                                "E0202",
+                                f"type parameter `{tp}` is defined twice on `{al.name}`"
+                            ).label(tsp, "duplicate type parameter")
+                        )
+                    seen_tp.push(tp)
+                    tnames.push(tp)
+                let aid = len(self.aliases)
+                self.aliases.push(
+                    AliasDef(name=al.name, module=mi, tparams=tnames, ty=al.ty, span=al.span)
+                )
+                self.insert_item(ref items, al.name, Item.Alias(aid), al.span)
             for c in m.consts:
                 let id = len(self.info.consts)
                 self.info.consts.push(
@@ -595,6 +639,7 @@ struct Checker:
                     case Some(Item.Struct(sid)):
                         let fields = self.resolve_fields(s.fields)
                         self.info.structs[sid].fields = fields
+                        self.info.structs[sid].defaults = [f.default for f in s.fields]
                     case _:
                         pass
         # ---- enum variants
@@ -694,6 +739,36 @@ struct Checker:
                 prog.modules[mi].consts[ci] = self.check_const(mi, prog.modules[mi].consts[ci], id)
         self.const_todo = {}
 
+        # ---- validate type aliases (even if unused)
+        for aid in 0..len(self.aliases):
+            let al = self.aliases[aid]
+            var targs = [Ty.Error for _ in al.tparams]
+            self.resolve_alias_tys(aid, targs, al.span)
+
+        # ---- validate default struct field and function parameter values
+        for mi in 0..len(prog.modules):
+            self.cur_mod = mi
+            for s in prog.modules[mi].structs:
+                match self.items[mi].get(s.name):
+                    case Some(Item.Struct(sid)):
+                        let st = self.info.structs[sid]
+                        for fi in 0..len(st.defaults):
+                            match st.defaults[fi]:
+                                case Some(def_e):
+                                    self.check_default_decl(def_e, st.fields[fi].1, mi, {})
+                                case None:
+                                    pass
+                    case _:
+                        pass
+            for f in prog.modules[mi].fns:
+                let sig = self.info.fns[f.id]
+                for pi in 0..len(sig.params):
+                    match sig.params[pi].default:
+                        case Some(def_e):
+                            self.check_default_decl(def_e, sig.params[pi].ty, mi, {})
+                        case None:
+                            pass
+
         # ---- struct invariants, checked like contracts about `self`
         for mi in 0..len(prog.modules):
             self.cur_mod = mi
@@ -731,7 +806,7 @@ struct Checker:
                                 f"rule input `{p.name}` is defined twice"
                             ).label(p.span, "duplicate")
                         )
-                    ps.push(ParamSig(name=p.name, ty=ty, by_ref=false))
+                    ps.push(ParamSig(name=p.name, ty=ty, by_ref=false, default=None))
                 self.check_fn(ref prog.modules[mi].tests[ti], ps, Ty.Unit)
         # ---- instances of generic functions used above (and the ones they use)
         self.check_pending(ref prog)
@@ -851,7 +926,7 @@ struct Checker:
                         f"parameter `{p.name}` is defined twice"
                     ).label(p.span, "duplicate")
                 )
-            params.push(ParamSig(name=p.name, ty=ty, by_ref=p.by_ref))
+            params.push(ParamSig(name=p.name, ty=ty, by_ref=p.by_ref, default=p.default))
         var ret = Ty.Unit
         match f.ret:
             case Some(t):
@@ -1010,6 +1085,8 @@ struct Checker:
                             found = Some(Ty.Struct(id))
                         case Some(Item.Enum(id)):
                             found = Some(Ty.Enum(id))
+                        case Some(Item.Alias(aid)):
+                            return self.resolve_alias(aid, args, span)
                         case Some(Item.GenType(tid)):
                             if len(args) == 0:
                                 let g = self.gtypes[tid]
@@ -1046,7 +1123,7 @@ struct Checker:
                 var cands = type_names()
                 for k, v in self.items[self.cur_mod].items():
                     match v:
-                        case Item.Struct(_) | Item.Enum(_) | Item.GenType(_):
+                        case Item.Struct(_) | Item.Enum(_) | Item.GenType(_) | Item.Alias(_):
                             cands.push(k)
                         case _:
                             pass
@@ -2467,6 +2544,31 @@ struct Checker:
                     else:
                         split.push(c)
                 s.kind = StmtKind.Match(scrut2, split)
+            case StmtKind.LetElse(pat, init, els):
+                var pat2 = pat
+                var init2 = init
+                var els2 = els
+                let st = self.check_expr(ref init2, None)
+                if st == Ty.Unit:
+                    self.err(
+                        diag.error(
+                            "E0301",
+                            "cannot match on `()`"
+                        ).label(init2.span, "this expression doesn't produce a value")
+                    )
+                self.scopes.push([])
+                self.check_block(ref els2)
+                self.scopes.pop()
+                if not block_diverges(els2):
+                    self.err(
+                        diag.error("E0301", "the `else` block of `let ... else` must diverge")
+                        .label(els2.span, "this block can fall through")
+                        .with_help(
+                            "end it with `return`, `break`, `continue`, `panic(...)`, or `exit(...)`"
+                        )
+                    )
+                self.check_pattern(ref pat2, st)
+                s.kind = StmtKind.LetElse(pat2, init2, els2)
             case StmtKind.Contract(_, _):
                 pass
 
@@ -2489,6 +2591,144 @@ struct Checker:
             if d.is_error():
                 n += 1
         return n
+
+    fn check_match_expr(ref self, ref e: Expr, scrut: Expr, cases: [Case], exp: Option[Ty]) -> Ty:
+        let span = e.span
+        if self.in_spec:
+            self.spec_err(span)
+        var scrut2 = scrut
+        var cases2 = cases
+        let st = self.check_expr(ref scrut2, None)
+        if st == Ty.Unit:
+            self.err(
+                diag.error(
+                    "E0301",
+                    "cannot `match` on `()`"
+                ).label(scrut2.span, "this expression doesn't produce a value")
+            )
+        let before = self.error_count()
+        var res_ty = Ty.Unknown
+        var arm_exp = exp
+        var arm_tys: [Ty] = []
+        var arm_spans: [Span] = []
+        for ci in 0..len(cases2):
+            self.scopes.push([])
+            self.check_pattern(ref cases2[ci].pat, st)
+            match cases2[ci].guard:
+                case Some(g):
+                    var g2 = g
+                    self.check_cond(ref g2)
+                    cases2[ci].guard = Some(g2)
+                case None:
+                    pass
+            let (at, asp) = self.check_match_arm(ref cases2[ci].body, arm_exp)
+            arm_tys.push(at)
+            arm_spans.push(asp)
+            if (res_ty == Ty.Unknown or res_ty == Ty.Never) and at != Ty.Never:
+                res_ty = at
+                if arm_exp.is_none() and not at.is_error():
+                    arm_exp = Some(at)
+            self.scopes.pop()
+        for ci in 0..len(arm_tys):
+            let at = arm_tys[ci]
+            if res_ty != Ty.Unknown and not compatible(res_ty, at):
+                let a = self.tn(res_ty)
+                let b = self.tn(at)
+                self.err(
+                    diag.error(
+                        "E0301",
+                        f"`match` arms have different types: {a} and {b}"
+                    ).label(arm_spans[ci], f"expected {a}, found {b}")
+                )
+        let pattern_errors = self.error_count() > before
+        if not st.is_error() and st != Ty.Unit and not pattern_errors:
+            self.check_match_cases(scrut2, cases2, st)
+        var split: [Case] = []
+        for c in cases2:
+            if binds_in_or(c.pat, false):
+                for q in or_split(c.pat):
+                    var c2 = c
+                    c2.pat = q
+                    split.push(c2)
+            else:
+                split.push(c)
+        e.kind = ExprKind.Match(scrut2, split)
+        if res_ty == Ty.Unknown:
+            return Ty.Never if len(cases2) > 0 else Ty.Error
+        return res_ty
+
+    fn check_match_arm(ref self, ref b: Block, exp: Option[Ty]) -> (Ty, Span):
+        self.scopes.push([])
+        let n = len(b.stmts)
+        if n == 0:
+            self.scopes.pop()
+            return (Ty.Unit, b.span)
+        var out: [Stmt] = []
+        var expanded = false
+        for i in 0..n - 1:
+            self.check_stmt(ref b.stmts[i])
+            if len(self.expand) > 0:
+                if not expanded:
+                    out = b.stmts[:i]
+                    expanded = true
+                for x in self.expand:
+                    for ex in stmt_exprs(x):
+                        self.check_mut_conflicts(ex)
+                    out.push(x)
+                self.expand = []
+                continue
+            for ex in stmt_exprs(b.stmts[i]):
+                self.check_mut_conflicts(ex)
+            if expanded:
+                out.push(b.stmts[i])
+        var last = b.stmts[n - 1]
+        # Allow a nested indented `match` as the tail expression of a `match` arm
+        match last.kind:
+            case StmtKind.Match(ms, mcs):
+                last.kind = StmtKind.ExprStmt(mk(ExprKind.Match(ms, mcs), last.span))
+            case _:
+                pass
+        var ty = Ty.Unit
+        var sp = last.span
+        match last.kind:
+            case StmtKind.ExprStmt(tail):
+                var t2 = tail
+                ty = self.check_expr(ref t2, exp)
+                self.check_mut_conflicts(t2)
+                sp = t2.span
+                last.kind = StmtKind.ExprStmt(t2)
+                if stmt_diverges(last):
+                    ty = Ty.Never
+                    t2.ty = Ty.Never
+                    last.kind = StmtKind.ExprStmt(t2)
+                if expanded:
+                    out.push(last)
+                else:
+                    b.stmts[n - 1] = last
+            case _:
+                self.check_stmt(ref last)
+                if len(self.expand) > 0:
+                    if not expanded:
+                        out = b.stmts[:n - 1]
+                        expanded = true
+                    for x in self.expand:
+                        for ex in stmt_exprs(x):
+                            self.check_mut_conflicts(ex)
+                        out.push(x)
+                    self.expand = []
+                else:
+                    for ex in stmt_exprs(last):
+                        self.check_mut_conflicts(ex)
+                    if expanded:
+                        out.push(last)
+                    else:
+                        b.stmts[n - 1] = last
+                if block_diverges(Block(stmts=out if expanded else b.stmts, span=b.span)):
+                    ty = Ty.Never
+        if expanded:
+            b.stmts = out
+        self.scopes.pop()
+        return (ty, sp)
 
     # ============================================================ patterns
     fn pat_mismatch(ref self, ty: Ty, span: Span, what: str):
@@ -2876,6 +3116,13 @@ struct Checker:
         match item:
             case Some(Item.Enum(e)):
                 eid = e
+            case Some(Item.Alias(aid)):
+                if len(self.aliases[aid].tparams) == 0:
+                    match self.resolve_alias_tys(aid, [], span):
+                        case Ty.Enum(e):
+                            eid = e
+                        case _:
+                            pass
             case Some(Item.GenType(tid)):
                 generic = true
                 if self.gtypes[tid].edecl.is_some():
@@ -4153,6 +4400,7 @@ struct Checker:
                             let body = mk(ExprKind.Ident(vname), sp)
                             let comp = Comp(
                                 kind=CompKind.Gen,
+                                key=None,
                                 body=body,
                                 name=vname,
                                 name_span=sp,
@@ -4163,7 +4411,14 @@ struct Checker:
                             )
                             e.kind = ExprKind.Call(
                                 callee,
-                                [Arg(by_ref=false, name=None, expr=mk(ExprKind.Comp(comp), sp))]
+                                [
+                                    Arg(
+                                        by_ref=false,
+                                        name=None,
+                                        is_spread=false,
+                                        expr=mk(ExprKind.Comp(comp), sp)
+                                    )
+                                ]
                             )
                     case _:
                         pass
@@ -4439,6 +4694,8 @@ struct Checker:
                         ).label(e2.span, f"expected {a}")
                     )
                 return tt
+            case ExprKind.Match(scrut, cases):
+                return self.check_match_expr(ref e, scrut, cases, exp)
             case ExprKind.Call(_, _):
                 return self.check_call(ref e, exp)
             case ExprKind.MethodCall(_, _, _, _):
@@ -4947,7 +5204,7 @@ struct Checker:
                 return Ty.Error
             case Some(Item.GenVariant(tid, _)):
                 return self.variant_value_generic(tid, name, span, ref e.res, span, exp)
-            case Some(Item.GenType(_)):
+            case Some(Item.GenType(_)) | Some(Item.Alias(_)):
                 self.err(
                     diag.error(
                         "E0310",
@@ -4999,6 +5256,25 @@ struct Checker:
             case Some(Item.GenType(tid)):
                 return self.variant_value_generic(tid, name, name_span, ref e.res, span, exp)
             case _:
+                pass
+        match self.alias_item(base):
+            case Some(aid):
+                if len(self.aliases[aid].tparams) == 0:
+                    let t = self.resolve_alias_tys(aid, [], base.span)
+                    match t:
+                        case Ty.Enum(eid):
+                            return self.variant_value(eid, name, name_span, ref e.res, span)
+                        case Ty.Error:
+                            return Ty.Error
+                        case _:
+                            self.err(
+                                diag.error(
+                                    "E0310",
+                                    self.tn(t) + " is a type, not a value"
+                                ).label(base.span, "not a value")
+                            )
+                            return Ty.Error
+            case None:
                 pass
         match self.applied_type(base):
             case Some(t):
@@ -5233,6 +5509,7 @@ struct Checker:
                 c.filter = Some(f2)
             case None:
                 pass
+        var kexp: Option[Ty] = None
         var bexp: Option[Ty] = None
         if c.kind == CompKind.List:
             match exp:
@@ -5240,6 +5517,22 @@ struct Checker:
                     bexp = Some(el)
                 case _:
                     pass
+        elif c.kind == CompKind.Map:
+            match exp:
+                case Some(Ty.Map(ek, ev)):
+                    kexp = Some(ek)
+                    bexp = Some(ev)
+                case _:
+                    pass
+        var kt = Ty.Error
+        match c.key:
+            case Some(k0):
+                var k2 = k0
+                kt = self.check_expr(ref k2, kexp)
+                self.check_key_type(kt, k2.span)
+                c.key = Some(k2)
+            case None:
+                pass
         let bt = self.check_expr(ref c.body, bexp)
         self.no_try -= 1
         while len(self.unpacks) > unpacked:
@@ -5248,15 +5541,15 @@ struct Checker:
         if c.par:
             let cx = self.par_stack.pop()
             e.caps = cx.captures
-            if c.filter.is_some() and c.kind == CompKind.List:
-                self.err(
-                    diag.error("E0508", "`if` filters in `par [...]` are not supported yet")
-                    .label(span, "filtered parallel comprehension")
-                    .with_help(
-                        "use a sequential comprehension, or `par sum(... if ...)` for reductions"
-                    )
-                )
         e.kind = ExprKind.Comp(c)
+        if c.kind == CompKind.Map and kt == Ty.Unit:
+            self.err(
+                diag.error(
+                    "E0301",
+                    "map comprehension key doesn't produce a value"
+                ).label(c.key.unwrap().span, "has type `()`")
+            )
+            return Ty.Error
         if bt == Ty.Unit:
             self.err(
                 diag.error(
@@ -5270,6 +5563,8 @@ struct Checker:
                 return Ty.Array(bt)
             case CompKind.Gen:
                 return bt
+            case CompKind.Map:
+                return Ty.Map(kt, bt)
 
     fn spec_err(ref self, span: Span):
         # report only the outermost offending expression
@@ -5282,7 +5577,7 @@ struct Checker:
             diag.error("E0606", "this is not allowed in a specification")
             .label(span, "not allowed here")
             .note(
-                "`requires`, `ensures`, `invariant` and `prove` may use arithmetic, comparisons, `and`/`or`/`not`, `len`, `abs`, `min`, `max`, fields, indexing, and `result`"
+                "`requires`, `ensures`, `invariant` and `prove` may use arithmetic, comparisons, `and`/`or`/`not`, `len`, `abs`, `min`, `max`, `Option`/`Result` checks (`is_ok`, `is_err`, `is_some`, `is_none`, `unwrap`), fields, indexing, and `result`"
             )
             .with_help(
                 "state it with those, or compute the value in the body and `assert` the fact there (the prover then knows it)"
@@ -5442,6 +5737,7 @@ struct Checker:
                                 if (
                                     self.generic_item(base).is_none()
                                     and self.type_path(base).is_none()
+                                    and self.alias_item(base).is_none()
                                 ):
                                     let targs = self.type_args(idx)
                                     e.kind = ExprKind.MethodCall(recv, name, name_span, args)
@@ -5482,6 +5778,28 @@ struct Checker:
                         self.check_all(ref args)
                         return Ty.Error
                     case _:
+                        pass
+                match self.alias_item(base):
+                    case Some(aid):
+                        let targs = self.type_args(idx)
+                        let t = self.resolve_alias_tys(aid, targs, callee.span)
+                        match t:
+                            case Ty.Struct(sid):
+                                res = CallRes.Ctor(sid)
+                                return self.check_ctor(sid, ref args, span)
+                            case Ty.Error:
+                                self.check_all(ref args)
+                                return Ty.Error
+                            case _:
+                                self.err(
+                                    diag.error(
+                                        "E0303",
+                                        self.tn(t) + " is not callable"
+                                    ).label(callee.span, "not callable")
+                                )
+                                self.check_all(ref args)
+                                return Ty.Error
+                    case None:
                         pass
                 match self.generic_item(base):
                     case Some(item):
@@ -5561,10 +5879,47 @@ struct Checker:
                 if self.in_spec:
                     self.spec_err(span)
                 let sig = self.info.fns[id]
-                return self.check_args(sig, ref args, span, 0)
+                return self.check_args(id, sig, ref args, span, 0)
             case Some(Item.Struct(sid)):
                 res = CallRes.Ctor(sid)
                 return self.check_ctor(sid, ref args, span)
+            case Some(Item.Alias(aid)):
+                let al = self.aliases[aid]
+                if len(al.tparams) > 0:
+                    self.resolve_alias_tys(aid, [], cspan)
+                    self.check_all(ref args)
+                    return Ty.Error
+                let t = self.resolve_alias_tys(aid, [], cspan)
+                match t:
+                    case Ty.Struct(sid):
+                        res = CallRes.Ctor(sid)
+                        return self.check_ctor(sid, ref args, span)
+                    case Ty.Enum(eid):
+                        var v = ""
+                        if len(self.info.enums[eid].variants) > 0:
+                            v = self.info.enums[eid].variants[0].name
+                        self.err(
+                            diag.error(
+                                "E0303",
+                                f"`{name}` is an enum; construct one of its variants"
+                            ).label(cspan, f"e.g. `{name}.{v}(...)`")
+                        )
+                        self.check_all(ref args)
+                        return Ty.Error
+                    case Ty.Int(_) | Ty.Float(_) | Ty.Str | Ty.Bool:
+                        conv = Some(t)
+                    case Ty.Error:
+                        self.check_all(ref args)
+                        return Ty.Error
+                    case _:
+                        self.err(
+                            diag.error(
+                                "E0303",
+                                f"`{name}` (" + self.tn(t) + ") is not callable"
+                            ).label(cspan, "not callable")
+                        )
+                        self.check_all(ref args)
+                        return Ty.Error
             case Some(Item.Enum(eid)):
                 var v = ""
                 if len(self.info.enums[eid].variants) > 0:
@@ -5865,47 +6220,148 @@ struct Checker:
         self.err(d)
         return true
 
-    fn check_args(ref self, sig: FnSig, ref args: [Arg], span: Span, skip: int) -> Ty:
+    fn check_args(ref self, fid: int, sig: FnSig, ref args: [Arg], span: Span, skip: int) -> Ty:
         let params = sig.params[min(skip, len(sig.params)):]
-        if len(args) != len(params):
-            var ps: [str] = []
-            for p in params:
-                ps.push(("ref " if p.by_ref else "") + p.name + ": " + self.info.ty_name(p.ty))
-            let np = len(params)
-            let na = len(args)
-            self.err(
-                diag.error(
-                    "E0302",
-                    f"`{sig.name}` takes {np} argument{plural(np)} but {na} "
-                    + ("was" if na == 1 else "were")
-                    + " given"
+        let np = len(params)
+        let na = len(args)
+        for a in args:
+            if a.is_spread:
+                self.err(
+                    diag.error(
+                        "E0302",
+                        "`..` spread is only allowed in struct constructors"
+                    ).label(a.expr.span, "not a struct constructor")
                 )
-                .label(span, "wrong number of arguments")
-                .note(f"signature: fn {sig.name}(" + ", ".join(ps) + ")")
-                .with_help(
-                    "pass one value per parameter, in order"
-                    if skip == 0
-                    else "pass one value per parameter after `self`; the value before the `.` is `self`"
-                )
-            )
-            self.check_all(ref args)
-            return sig.ret
-        var mut_roots: [(int, [str], Span)] = []
-        for i in 0..len(args):
-            let p = params[i]
+                self.check_unchecked(ref args)
+                return sig.ret
+        var placed: [Option[Arg]] = [None] * np
+        var seen_kw = false
+        var had_err = false
+        var pos = 0
+        var too_many = false
+        for i in 0..na:
             match args[i].name:
-                case Some((n, nsp)):
-                    if n != p.name:
+                case None:
+                    if seen_kw:
                         self.err(
                             diag.error(
                                 "E0302",
-                                f"keyword argument `{n}` doesn't match parameter `{p.name}`"
-                            )
-                            .label(nsp, "unexpected name")
-                            .note("keyword arguments must be given in parameter order")
+                                "positional argument cannot follow a keyword argument"
+                            ).label(args[i].expr.span, "use `name=` or put it before keyword arguments")
                         )
+                        had_err = true
+                    elif pos < np:
+                        placed[pos] = Some(args[i])
+                        pos += 1
+                    else:
+                        too_many = true
+                        pos += 1
+                case Some((n, nsp)):
+                    seen_kw = true
+                    var pi = -1
+                    for k in 0..np:
+                        if params[k].name == n:
+                            pi = k
+                            break
+                    if pi < 0:
+                        var d = diag.error(
+                            "E0302",
+                            f"`{sig.name}` has no parameter `{n}`"
+                        ).label(nsp, "unknown parameter")
+                        match best_match(n, [p.name for p in params]):
+                            case Some(b):
+                                d = d.with_help(f"did you mean `{b}`?").fix(nsp, b, "replace")
+                            case None:
+                                pass
+                        self.err(d)
+                        had_err = true
+                    elif placed[pi].is_some():
+                        self.err(
+                            diag.error(
+                                "E0302",
+                                f"argument for parameter `{n}` given twice"
+                            ).label(nsp, "duplicate argument")
+                        )
+                        had_err = true
+                    else:
+                        placed[pi] = Some(args[i])
+        var missing: [str] = []
+        for pi in 0..np:
+            if placed[pi].is_none() and params[pi].default.is_none():
+                missing.push(params[pi].name)
+        if too_many or len(missing) > 0:
+            var ps: [str] = []
+            var req = 0
+            for p in params:
+                if p.default.is_none():
+                    req += 1
+                let dmark = " = ..." if p.default.is_some() else ""
+                ps.push(
+                    ("ref " if p.by_ref else "") + p.name + ": " + self.info.ty_name(p.ty) + dmark
+                )
+            let help = (
+                "pass one value per parameter, in order"
+                if skip == 0
+                else "pass one value per parameter after `self`; the value before the `.` is `self`"
+            )
+            if not seen_kw:
+                let expect = (
+                    f"{np} argument{plural(np)}" if req == np else f"{req} to {np} arguments"
+                )
+                self.err(
+                    diag.error(
+                        "E0302",
+                        f"`{sig.name}` takes {expect} but {na} "
+                        + ("was" if na == 1 else "were")
+                        + " given"
+                    )
+                    .label(span, "wrong number of arguments")
+                    .note(f"signature: fn {sig.name}(" + ", ".join(ps) + ")")
+                    .with_help(help)
+                )
+            elif len(missing) > 0:
+                let ms = ", ".join(["`" + m + "`" for m in missing])
+                self.err(
+                    diag.error(
+                        "E0302",
+                        f"missing argument{plural(len(missing))} {ms} for `{sig.name}`"
+                    )
+                    .label(span, "missing required argument")
+                    .note(f"signature: fn {sig.name}(" + ", ".join(ps) + ")")
+                )
+            else:
+                self.err(
+                    diag.error(
+                        "E0302",
+                        f"`{sig.name}` takes at most {np} argument{plural(np)} but {na} were given"
+                    )
+                    .label(span, "too many arguments")
+                    .note(f"signature: fn {sig.name}(" + ", ".join(ps) + ")")
+                )
+            had_err = true
+        if had_err:
+            self.check_unchecked(ref args)
+            return sig.ret
+        let def_env = self.fn_tenvs.get(fid).unwrap_or({})
+        var ordered: [Arg] = []
+        for pi in 0..np:
+            match placed[pi]:
+                case Some(a):
+                    ordered.push(a)
                 case None:
-                    pass
+                    let raw = params[pi].default.unwrap()
+                    let de = self.eval_default_at_call(
+                        raw,
+                        params[pi].ty,
+                        sig.module,
+                        def_env,
+                        span
+                    )
+                    ordered.push(Arg(by_ref=false, name=None, is_spread=false, expr=de))
+        args = ordered
+        var mut_roots: [(int, [str], Span)] = []
+        for i in 0..len(args):
+            let p = params[i]
             self.check_arg(ref args[i].expr, p.ty)
             if p.by_ref:
                 if not args[i].by_ref:
@@ -5966,7 +6422,76 @@ struct Checker:
         if self.in_spec:
             self.spec_err(span)
         let s = self.info.structs[sid]
-        self.check_field_args(s.name, s.fields, ref args, span)
+        if len(args) > 0 and args[0].is_spread:
+            if args[0].by_ref:
+                self.err(
+                    diag.error(
+                        "E0402",
+                        "constructor arguments can't be `ref`"
+                    ).label(args[0].expr.span, "remove `ref`")
+                )
+            self.check_arg(ref args[0].expr, Ty.Struct(sid))
+            var seen: [str] = []
+            for i in 1..len(args):
+                if args[i].is_spread:
+                    self.err(
+                        diag.error(
+                            "E0302",
+                            "`..` spread can only be the first argument in a struct constructor"
+                        ).label(args[i].expr.span, "unexpected `..`")
+                    )
+                    if args[i].expr.ty == Ty.Unknown:
+                        self.check_expr(ref args[i].expr, None)
+                    continue
+                if args[i].by_ref:
+                    self.err(
+                        diag.error(
+                            "E0402",
+                            "constructor arguments can't be `ref`"
+                        ).label(args[i].expr.span, "remove `ref`")
+                    )
+                match args[i].name:
+                    case None:
+                        self.err(
+                            diag.error(
+                                "E0302",
+                                "fields after `..` must be given as `field=value`"
+                            ).label(args[i].expr.span, "add `field=`")
+                        )
+                        if args[i].expr.ty == Ty.Unknown:
+                            self.check_expr(ref args[i].expr, None)
+                    case Some((n, nsp)):
+                        var fi = -1
+                        for k, f in enumerate(s.fields):
+                            if f.0 == n:
+                                fi = k
+                                break
+                        if fi >= 0:
+                            self.check_arg(ref args[i].expr, s.fields[fi].1)
+                            if n in seen:
+                                self.err(
+                                    diag.error(
+                                        "E0302",
+                                        f"field `{n}` given twice"
+                                    ).label(nsp, "duplicate")
+                                )
+                            seen.push(n)
+                        else:
+                            var d = diag.error(
+                                "E0205",
+                                f"`{s.name}` has no field `{n}`"
+                            ).label(nsp, "unknown field")
+                            match best_match(n, [f.0 for f in s.fields]):
+                                case Some(b):
+                                    d = d.with_help(f"did you mean `{b}`?").fix(nsp, b, "replace")
+                                case None:
+                                    pass
+                            self.err(d)
+                            if args[i].expr.ty == Ty.Unknown:
+                                self.check_expr(ref args[i].expr, None)
+            return Ty.Struct(sid)
+        let def_env = self.struct_tenvs.get(sid).unwrap_or({})
+        self.check_field_args(s.name, s.fields, s.defaults, s.module, def_env, ref args, span)
         return Ty.Struct(sid)
 
     # `Enum.Variant` used as a value.
@@ -6006,6 +6531,211 @@ struct Checker:
         self.err(d)
         return Ty.Error
 
+    fn resolve_alias(ref self, aid: int, args: [TypeExpr], span: Span) -> Ty:
+        let al = self.aliases[aid]
+        if len(al.tparams) == 0:
+            if len(args) > 0:
+                self.err(
+                    diag.error(
+                        "E0334",
+                        f"`{al.name}` is not generic"
+                    ).label(span, "remove the type arguments")
+                )
+            return self.resolve_alias_tys(aid, [], span)
+        if len(args) == 0:
+            let d = diag.error(
+                "E0334",
+                f"`{al.name}` needs type arguments"
+            ).label(span, f"e.g. `{al.name}[{int_names(al.tparams)}]`")
+            self.err(d.note(f"declared as `type {al.name}[{', '.join(al.tparams)}] = ...`"))
+            return Ty.Error
+        if len(args) != len(al.tparams):
+            let n = len(al.tparams)
+            let na = len(args)
+            self.err(
+                diag.error(
+                    "E0334",
+                    f"`{al.name}` takes {n} type argument{plural(n)} but {na} "
+                    + ("was" if na == 1 else "were")
+                    + " given"
+                )
+                .label(span, "wrong number of type arguments")
+                .note(f"declared as `type {al.name}[{', '.join(al.tparams)}] = ...`")
+            )
+            return Ty.Error
+        var targs: [Ty] = []
+        for a in args:
+            targs.push(self.resolve_type(a))
+        return self.resolve_alias_tys(aid, targs, span)
+
+    fn resolve_alias_tys(ref self, aid: int, targs: [Ty], span: Span) -> Ty:
+        let al = self.aliases[aid]
+        if len(al.tparams) == 0 and len(targs) > 0:
+            self.err(
+                diag.error(
+                    "E0334",
+                    f"`{al.name}` is not generic"
+                ).label(span, "remove the type arguments")
+            )
+            return Ty.Error
+        if len(al.tparams) > 0 and len(targs) != len(al.tparams):
+            let n = len(al.tparams)
+            let na = len(targs)
+            self.err(
+                diag.error(
+                    "E0334",
+                    f"`{al.name}` takes {n} type argument{plural(n)} but {na} "
+                    + ("was" if na == 1 else "were")
+                    + " given"
+                )
+                .label(span, "wrong number of type arguments")
+                .note(f"declared as `type {al.name}[{', '.join(al.tparams)}] = ...`")
+            )
+            return Ty.Error
+        if aid in self.alias_stack:
+            self.err(
+                diag.error(
+                    "E0309",
+                    f"type alias `{al.name}` refers to itself"
+                ).label(al.span, "cyclic type alias")
+            )
+            return Ty.Error
+        var env: {str: Ty} = {}
+        for i in 0..min(len(al.tparams), len(targs)):
+            env[al.tparams[i]] = targs[i]
+        self.alias_stack.push(aid)
+        let saved = self.enter(al.module, env)
+        let res = self.resolve_type(al.ty)
+        self.leave(saved)
+        self.alias_stack.pop()
+        return res
+
+    # The type alias named by `e` (`Name` or `module.Name`), if any.
+    fn alias_item(self, e: Expr) -> Option[int]:
+        var it: Option[Item] = None
+        match e.kind:
+            case ExprKind.Ident(name):
+                if self.defined_at(name).is_none():
+                    it = self.item(name)
+            case ExprKind.Field(b, name, _):
+                match b.kind:
+                    case ExprKind.Ident(m):
+                        if self.defined_at(m).is_none():
+                            match self.item(m):
+                                case Some(Item.Module(mi)):
+                                    it = self.items[mi].get(name)
+                                case _:
+                                    pass
+                    case _:
+                        pass
+            case _:
+                pass
+        match it:
+            case Some(Item.Alias(aid)):
+                return Some(aid)
+            case _:
+                return None
+
+    # Validate a default value once at its declaration site.
+    fn check_default_decl(ref self, raw: Expr, expected: Ty, def_mod: int, def_env: {str: Ty}):
+        if expected.is_error():
+            return
+        let s_locals = self.locals
+        let s_scopes = self.scopes
+        let s_ret = self.ret_ty
+        let s_loops = self.loops
+        let s_par = self.par_stack
+        let s_spec = self.in_spec
+        let s_notry = self.no_try
+        let s_unpacks = self.unpacks
+        let s_gen = self.allow_gen
+        let s_refp = self.ref_paths
+        let s_own = self.own_self
+        self.locals = []
+        self.scopes = [[]]
+        self.ret_ty = Ty.Unit
+        self.loops = []
+        self.par_stack = []
+        self.in_spec = false
+        self.no_try = 0
+        self.unpacks = []
+        self.allow_gen = false
+        self.ref_paths = []
+        self.own_self = (-1, -1)
+        let saved = self.enter(def_mod, def_env)
+        let before = len(self.diags)
+        self.default_stack.push(raw.span)
+        var e = raw
+        self.check_arg(ref e, expected)
+        self.default_stack.pop()
+        if len(self.diags) > before:
+            self.bad_defaults[raw.span] = true
+        self.leave(saved)
+        self.locals = s_locals
+        self.scopes = s_scopes
+        self.ret_ty = s_ret
+        self.loops = s_loops
+        self.par_stack = s_par
+        self.in_spec = s_spec
+        self.no_try = s_notry
+        self.unpacks = s_unpacks
+        self.allow_gen = s_gen
+        self.ref_paths = s_refp
+        self.own_self = s_own
+
+    # Instantiate and check a default value in the caller's local-id space (with empty scopes).
+    fn eval_default_at_call(
+        ref self,
+        raw: Expr,
+        expected: Ty,
+        def_mod: int,
+        def_env: {str: Ty},
+        call_span: Span
+    ) -> Expr:
+        if raw.span in self.bad_defaults or expected.is_error():
+            var bad = mk(ExprKind.Int(0), call_span)
+            bad.ty = Ty.Error
+            return bad
+        if raw.span in self.default_stack:
+            self.err(
+                diag.error(
+                    "E0309",
+                    "default value refers to itself recursively"
+                ).label(raw.span, "cyclic default value")
+            )
+            self.bad_defaults[raw.span] = true
+            var bad = mk(ExprKind.Int(0), call_span)
+            bad.ty = Ty.Error
+            return bad
+        let s_scopes = self.scopes
+        let s_ret = self.ret_ty
+        let s_loops = self.loops
+        let s_unpacks = self.unpacks
+        let s_gen = self.allow_gen
+        let s_refp = self.ref_paths
+        let s_own = self.own_self
+        self.scopes = [[]]
+        self.ret_ty = Ty.Unit
+        self.loops = []
+        self.unpacks = []
+        self.allow_gen = false
+        self.ref_paths = []
+        self.own_self = (-1, -1)
+        let saved = self.enter(def_mod, def_env)
+        self.default_stack.push(raw.span)
+        var e = raw
+        self.check_arg(ref e, expected)
+        self.default_stack.pop()
+        self.leave(saved)
+        self.scopes = s_scopes
+        self.ret_ty = s_ret
+        self.loops = s_loops
+        self.unpacks = s_unpacks
+        self.allow_gen = s_gen
+        self.ref_paths = s_refp
+        self.own_self = s_own
+        return e
+
     # The struct or enum named by `Name` or `module.Name` (if `e` is such a path).
     fn type_path(self, e: Expr) -> Option[Item]:
         var it: Option[Item] = None
@@ -6032,67 +6762,34 @@ struct Checker:
             case _:
                 return None
 
-    # Arguments of a struct constructor or enum variant, positional or `field=value`.
-    fn check_field_args(ref self, what: str, fields: [(str, Ty)], ref args: [Arg], span: Span):
-        let keyword = any(a.name.is_some() for a in args)
-        if keyword:
-            var seen: [str] = []
-            for i in 0..len(args):
-                match args[i].name:
-                    case None:
-                        self.err(
-                            diag.error(
-                                "E0302",
-                                "mix of positional and keyword arguments"
-                            ).label(args[i].expr.span, "add `field=`")
-                        )
-                        self.check_expr(ref args[i].expr, None)
-                    case Some((n, nsp)):
-                        var fi = -1
-                        for k, f in enumerate(fields):
-                            if f.0 == n:
-                                fi = k
-                                break
-                        if fi >= 0:
-                            self.check_arg(ref args[i].expr, fields[fi].1)
-                            if n in seen:
-                                self.err(
-                                    diag.error(
-                                        "E0302",
-                                        f"field `{n}` given twice"
-                                    ).label(nsp, "duplicate")
-                                )
-                            seen.push(n)
-                        else:
-                            var d = diag.error(
-                                "E0205",
-                                f"`{what}` has no field `{n}`"
-                            ).label(nsp, "unknown field")
-                            match best_match(n, [f.0 for f in fields]):
-                                case Some(b):
-                                    d = d.with_help(f"did you mean `{b}`?").fix(nsp, b, "replace")
-                                case None:
-                                    pass
-                            self.err(d)
-                            self.check_expr(ref args[i].expr, None)
-            var missing: [str] = []
-            for f in fields:
-                if f.0 not in seen:
-                    missing.push(f.0)
-            if len(missing) > 0:
-                let s = "s" if len(missing) > 1 else ""
-                let ms = ", ".join(["`" + m + "`" for m in missing])
+    # Arguments of a struct constructor or enum variant, positional and/or `field=value`.
+    fn check_field_args(
+        ref self,
+        what: str,
+        fields: [(str, Ty)],
+        defaults: [Option[Expr]],
+        def_mod: int,
+        def_env: {str: Ty},
+        ref args: [Arg],
+        span: Span
+    ):
+        for a in args:
+            if a.is_spread:
                 self.err(
                     diag.error(
                         "E0302",
-                        f"missing field{s} {ms} in `{what}(...)`"
-                    ).label(span, "every field needs a value")
+                        "`..` spread is only allowed as the first argument of a struct constructor"
+                    ).label(a.expr.span, "unexpected `..`")
                 )
-        else:
-            if len(args) != len(fields):
+                self.check_unchecked(ref args)
+                return
+        let nf = len(fields)
+        let na = len(args)
+        let keyword = any(a.name.is_some() for a in args)
+        let has_defaults = any(d.is_some() for d in defaults)
+        if not keyword and not has_defaults:
+            if na != nf:
                 let fs = [f.0 + ": " + self.info.ty_name(f.1) for f in fields]
-                let nf = len(fields)
-                let na = len(args)
                 self.err(
                     diag.error(
                         "E0302",
@@ -6103,9 +6800,9 @@ struct Checker:
                     .label(span, "wrong number of values")
                     .note("fields: " + ", ".join(fs))
                 )
-                self.check_all(ref args)
+                self.check_unchecked(ref args)
                 return
-            for i in 0..len(args):
+            for i in 0..na:
                 if args[i].by_ref:
                     self.err(
                         diag.error(
@@ -6114,6 +6811,101 @@ struct Checker:
                         ).label(args[i].expr.span, "remove `ref`")
                     )
                 self.check_arg(ref args[i].expr, fields[i].1)
+            return
+        var seen: [bool] = [false] * nf
+        var seen_kw = false
+        var pos = 0
+        var too_many = false
+        for i in 0..na:
+            if args[i].by_ref:
+                self.err(
+                    diag.error(
+                        "E0402",
+                        "constructor arguments can't be `ref`"
+                    ).label(args[i].expr.span, "remove `ref`")
+                )
+            match args[i].name:
+                case None:
+                    if seen_kw:
+                        self.err(
+                            diag.error(
+                                "E0302",
+                                "positional argument cannot follow a keyword argument"
+                            ).label(args[i].expr.span, "add `field=`")
+                        )
+                        if args[i].expr.ty == Ty.Unknown:
+                            self.check_expr(ref args[i].expr, None)
+                    elif pos < nf:
+                        self.check_arg(ref args[i].expr, fields[pos].1)
+                        seen[pos] = true
+                        pos += 1
+                    else:
+                        too_many = true
+                        if args[i].expr.ty == Ty.Unknown:
+                            self.check_expr(ref args[i].expr, None)
+                        pos += 1
+                case Some((n, nsp)):
+                    seen_kw = true
+                    var fi = -1
+                    for k, f in enumerate(fields):
+                        if f.0 == n:
+                            fi = k
+                            break
+                    if fi >= 0:
+                        self.check_arg(ref args[i].expr, fields[fi].1)
+                        if seen[fi]:
+                            self.err(
+                                diag.error(
+                                    "E0302",
+                                    f"field `{n}` given twice"
+                                ).label(nsp, "duplicate")
+                            )
+                        seen[fi] = true
+                    else:
+                        var d = diag.error(
+                            "E0205",
+                            f"`{what}` has no field `{n}`"
+                        ).label(nsp, "unknown field")
+                        match best_match(n, [f.0 for f in fields]):
+                            case Some(b):
+                                d = d.with_help(f"did you mean `{b}`?").fix(nsp, b, "replace")
+                            case None:
+                                pass
+                        self.err(d)
+                        if args[i].expr.ty == Ty.Unknown:
+                            self.check_expr(ref args[i].expr, None)
+        if too_many:
+            let fs = [f.0 + ": " + self.info.ty_name(f.1) for f in fields]
+            self.err(
+                diag.error(
+                    "E0302",
+                    f"`{what}` has {nf} field{plural(nf)} but {na} value"
+                    + (" was" if na == 1 else "s were")
+                    + " given"
+                )
+                .label(span, "too many values")
+                .note("fields: " + ", ".join(fs))
+            )
+        var missing: [str] = []
+        for fi in 0..nf:
+            if not seen[fi]:
+                if fi < len(defaults) and defaults[fi].is_some():
+                    let raw = defaults[fi].unwrap()
+                    let de = self.eval_default_at_call(raw, fields[fi].1, def_mod, def_env, span)
+                    args.push(
+                        Arg(by_ref=false, name=Some((fields[fi].0, span)), is_spread=false, expr=de)
+                    )
+                else:
+                    missing.push(fields[fi].0)
+        if len(missing) > 0:
+            let s = "s" if len(missing) > 1 else ""
+            let ms = ", ".join(["`" + m + "`" for m in missing])
+            self.err(
+                diag.error(
+                    "E0302",
+                    f"missing field{s} {ms} in `{what}(...)`"
+                ).label(span, "every field without a default needs a value")
+            )
 
     fn nargs(ref self, name: str, ref args: [Arg], n: int, span: Span) -> bool:
         if len(args) != n:
@@ -6434,6 +7226,34 @@ struct Checker:
                             ).label(args[0].expr.span, "not an array")
                         )
                         return Ty.Error
+            case Builtin.Zip:
+                if not self.nargs(name, ref args, 2, span):
+                    return Ty.Error
+                let t0 = self.check_expr(ref args[0].expr, None)
+                let t1 = self.check_expr(ref args[1].expr, None)
+                match (t0, t1):
+                    case (Ty.Array(ea), Ty.Array(eb)):
+                        return Ty.Array(Ty.Tuple([ea, eb]))
+                    case (Ty.Error, _) | (_, Ty.Error):
+                        return Ty.Error
+                    case (Ty.Array(_), _):
+                        let tn = self.tn(t1)
+                        self.err(
+                            diag.error(
+                                "E0301",
+                                f"`zip` needs arrays, found {tn}"
+                            ).label(args[1].expr.span, "not an array")
+                        )
+                        return Ty.Error
+                    case _:
+                        let tn = self.tn(t0)
+                        self.err(
+                            diag.error(
+                                "E0301",
+                                f"`zip` needs arrays, found {tn}"
+                            ).label(args[0].expr.span, "not an array")
+                        )
+                        return Ty.Error
             case Builtin.Ord:
                 if self.nargs(name, ref args, 1, span):
                     self.check_expr(ref args[0].expr, Some(Ty.Str))
@@ -6518,8 +7338,10 @@ struct Checker:
                     case CallRes.In:
                         e.kind = ExprKind.Contains(a2[0].expr, r2, false)
                         return t
-                    # `float.from_bits(u)`: a plain call; the type name is no value
-                    case CallRes.Builtin(Builtin.FromBits) | CallRes.Builtin(Builtin.FromUtf8):
+                    # `float.from_bits(u)`, `u32.from_le_bytes(bs)`: a plain call; the type name is no value
+                    case CallRes.Builtin(Builtin.FromBits) | CallRes.Builtin(
+                        Builtin.FromUtf8
+                    ) | CallRes.Builtin(Builtin.FromLeBytes) | CallRes.Builtin(Builtin.FromBeBytes):
                         e.kind = ExprKind.Call(r2, a2)
                         e.cres = res
                         return t
@@ -6556,10 +7378,35 @@ struct Checker:
                                     if self.in_spec:
                                         self.spec_err(span)
                                     let sig = self.info.fns[id]
-                                    return self.check_args(sig, ref args, span, 0)
+                                    return self.check_args(id, sig, ref args, span, 0)
                                 case Some(Item.Struct(sid)):
                                     res = CallRes.Ctor(sid)
                                     return self.check_ctor(sid, ref args, span)
+                                case Some(Item.Alias(aid)):
+                                    let al = self.aliases[aid]
+                                    if len(al.tparams) > 0:
+                                        self.resolve_alias_tys(aid, [], name_span)
+                                        self.check_all(ref args)
+                                        return Ty.Error
+                                    let t = self.resolve_alias_tys(aid, [], name_span)
+                                    match t:
+                                        case Ty.Struct(sid):
+                                            res = CallRes.Ctor(sid)
+                                            return self.check_ctor(sid, ref args, span)
+                                        case Ty.Error:
+                                            self.check_all(ref args)
+                                            return Ty.Error
+                                        case _:
+                                            self.err(
+                                                diag.error(
+                                                    "E0303",
+                                                    f"`{rname}.{name}` ("
+                                                    + self.tn(t)
+                                                    + ") is not callable"
+                                                ).label(name_span, "not callable")
+                                            )
+                                            self.check_all(ref args)
+                                            return Ty.Error
                                 case Some(Item.GenFn(g)):
                                     return self.call_generic_fn(
                                         g,
@@ -6592,6 +7439,13 @@ struct Checker:
                         case Some(Item.Enum(eid)):
                             recv.res = Res.Enum(eid)
                             static_ty = Some(Ty.Enum(eid))
+                        case Some(Item.Alias(aid)):
+                            if len(self.aliases[aid].tparams) == 0:
+                                let t = self.resolve_alias_tys(aid, [], recv.span)
+                                if t.is_error():
+                                    self.check_all(ref args)
+                                    return Ty.Error
+                                static_ty = Some(t)
                         case Some(Item.GenType(tid)):
                             return self.static_generic(
                                 tid,
@@ -6658,6 +7512,13 @@ struct Checker:
                                             static_ty = Some(Ty.Struct(sid))
                                         case Some(Item.Enum(eid)):
                                             static_ty = Some(Ty.Enum(eid))
+                                        case Some(Item.Alias(aid)):
+                                            if len(self.aliases[aid].tparams) == 0:
+                                                let t = self.resolve_alias_tys(aid, [], recv.span)
+                                                if t.is_error():
+                                                    self.check_all(ref args)
+                                                    return Ty.Error
+                                                static_ty = Some(t)
                                         case Some(Item.GenType(tid)):
                                             return self.static_generic(
                                                 tid,
@@ -6715,7 +7576,7 @@ struct Checker:
                                 case Some(id):
                                     res = CallRes.Fn(id)
                                     let sig = self.info.fns[id]
-                                    return self.check_args(sig, ref args, span, 0)
+                                    return self.check_args(id, sig, ref args, span, 0)
                                 case None:
                                     return Ty.Error
                         case None:
@@ -6736,7 +7597,7 @@ struct Checker:
                         if self.in_spec:
                             self.spec_err(span)
                         res = CallRes.Fn(id)
-                        return self.check_args(sig, ref args, span, 0)
+                        return self.check_args(id, sig, ref args, span, 0)
                     case None:
                         var d = diag.error(
                             "E0206",
@@ -6828,7 +7689,7 @@ struct Checker:
                         if sig.params[0].by_ref:
                             self.check_mutation_target(recv, f"call `ref self` method `{name}` on")
                         res = CallRes.Method(id)
-                        let ret = self.check_args(sig, ref args, span, 1)
+                        let ret = self.check_args(id, sig, ref args, span, 1)
                         # by-value arguments are evaluated (and kept) before the call, so they may
                         # read the receiver; another `ref` to it would be a second live alias
                         if sig.params[0].by_ref:
@@ -6945,7 +7806,7 @@ struct Checker:
                 if args[i].expr.ty == Ty.Unknown:
                     self.check_expr(ref args[i].expr, None)
         else:
-            self.check_field_args(label, v.fields, ref args, span)
+            self.check_field_args(label, v.fields, [], 0, {}, ref args, span)
         return Ty.Enum(eid)
 
     fn no_targs(ref self, name: str, span: Span):
@@ -7531,6 +8392,9 @@ struct Checker:
                         if rt == Ty.Float(FloatTy.F32):
                             return Ty.Int(IntTy.U32)
                         return Ty.Int(IntTy.U64)
+                    case NumM.ToLeBytes | NumM.ToBeBytes:
+                        self.typed_args(name, ref args, [], span)
+                        return Ty.Array(Ty.Int(IntTy.U8))
             case None:
                 pass
         var names: [str] = []
@@ -7592,6 +8456,14 @@ struct Checker:
                     res = CallRes.Builtin(Builtin.FromBits)
                     let ut = Ty.Int(IntTy.U32 if k == FloatTy.F32 else IntTy.U64)
                     self.typed_args(f"{tname}.from_bits", ref args, [ut], span)
+                    return pt
+            case Ty.Int(_):
+                if name == "from_le_bytes" or name == "from_be_bytes":
+                    res = CallRes.Builtin(
+                        Builtin.FromLeBytes if name == "from_le_bytes" else Builtin.FromBeBytes
+                    )
+                    let bytes = Ty.Array(Ty.Int(IntTy.U8))
+                    self.typed_args(f"{tname}.{name}", ref args, [bytes], span)
                     return pt
             case Ty.Str:
                 if name == "from_utf8":
@@ -8060,6 +8932,7 @@ struct Checker:
                     name=g.name,
                     module=g.module,
                     fields=[],
+                    defaults=[],
                     methods={},
                     span=sd.span,
                     c_name=c_name,
@@ -8085,6 +8958,14 @@ struct Checker:
             case Some(sd):
                 let fs = self.resolve_fields(sd.fields)
                 self.info.structs[id].fields = fs
+                self.info.structs[id].defaults = [f.default for f in sd.fields]
+                self.struct_tenvs[id] = env
+                for fi in 0..len(sd.fields):
+                    match sd.fields[fi].default:
+                        case Some(def_e):
+                            self.check_default_decl(def_e, fs[fi].1, g.module, env)
+                        case None:
+                            pass
             case None:
                 pass
         self.leave(saved)
@@ -8172,6 +9053,13 @@ struct Checker:
         self.info.fns[id].params = params
         self.info.fns[id].ret = ret
         self.info.fns[id].has_self = has_self
+        self.fn_tenvs[id] = env
+        for pi in 0..len(params):
+            match params[pi].default:
+                case Some(def_e):
+                    self.check_default_decl(def_e, params[pi].ty, module, env)
+                case None:
+                    pass
         self.pending.push(Pending(module=module, env=env, decl=decl, what=what))
         return Some(id)
 
@@ -8194,7 +9082,7 @@ struct Checker:
             let some = mk(
                 ExprKind.Call(
                     mk(ExprKind.Ident("Some"), sp),
-                    [Arg(by_ref=false, name=None, expr=val)]
+                    [Arg(by_ref=false, name=None, is_spread=false, expr=val)]
                 ),
                 sp
             )
@@ -8214,7 +9102,7 @@ struct Checker:
         let decl = FnDecl(
             name="from_int",
             name_span=sp,
-            params=[Param(name="i", span=sp, ty=None, by_ref=false, mutable=false)],
+            params=[Param(name="i", span=sp, ty=None, by_ref=false, mutable=false, default=None)],
             ret=None,
             requires=[],
             ensures=[],
@@ -8237,7 +9125,7 @@ struct Checker:
                 name="from_int",
                 module=en.module,
                 idx=0,
-                params=[ParamSig(name="i", ty=Ty.Int(IntTy.I64), by_ref=false)],
+                params=[ParamSig(name="i", ty=Ty.Int(IntTy.I64), by_ref=false, default=None)],
                 ret=ret,
                 c_name=f"{mm}__{en.name}__from_int",
                 is_extern=false,
@@ -8365,23 +9253,70 @@ struct Checker:
     # ------------------------------------------------------------ inference
     # Binds type parameters by matching a declared type against an actual one.
     fn unify(self, te: TypeExpr, actual: Ty, tparams: [str], module: int, ref sub: [Option[Ty]]):
+        self.unify_d(te, actual, tparams, module, ref sub, 0)
+
+    fn unify_d(
+        self,
+        te: TypeExpr,
+        actual: Ty,
+        tparams: [str],
+        module: int,
+        ref sub: [Option[Ty]],
+        depth: int
+    ):
+        if depth > 32:
+            return
         match te:
             case TypeExpr.Named(path, args, _):
-                if len(args) == 0:
-                    if len(path) == 1:
-                        for i, p in enumerate(tparams):
-                            if p == path[0]:
-                                if sub[i].is_none() and actual != Ty.Unknown:
-                                    sub[i] = Some(actual)
-                                break
-                    return
+                if len(args) == 0 and len(path) == 1:
+                    for i, p in enumerate(tparams):
+                        if p == path[0]:
+                            if sub[i].is_none() and actual != Ty.Unknown:
+                                sub[i] = Some(actual)
+                            return
                 match self.item_at(module, path):
+                    case Some(Item.Alias(aid)):
+                        let al = self.aliases[aid]
+                        if len(al.tparams) == 0:
+                            return
+                        if len(args) == len(al.tparams):
+                            var sub_al: [Option[Ty]] = [None] * len(al.tparams)
+                            self.unify_d(
+                                al.ty,
+                                actual,
+                                al.tparams,
+                                al.module,
+                                ref sub_al,
+                                depth + 1
+                            )
+                            for j in 0..len(args):
+                                match sub_al[j]:
+                                    case Some(bt):
+                                        self.unify_d(
+                                            args[j],
+                                            bt,
+                                            tparams,
+                                            module,
+                                            ref sub,
+                                            depth + 1
+                                        )
+                                    case None:
+                                        pass
                     case Some(Item.GenType(tid)):
+                        if len(args) == 0:
+                            return
                         match self.origin(actual):
                             case Some((at, aargs)):
                                 if tid == at:
                                     for i in 0..min(len(args), len(aargs)):
-                                        self.unify(args[i], aargs[i], tparams, module, ref sub)
+                                        self.unify_d(
+                                            args[i],
+                                            aargs[i],
+                                            tparams,
+                                            module,
+                                            ref sub,
+                                            depth + 1
+                                        )
                             case None:
                                 pass
                     case _:
@@ -8389,14 +9324,14 @@ struct Checker:
             case TypeExpr.Array(elem, _):
                 match actual:
                     case Ty.Array(a):
-                        self.unify(elem, a, tparams, module, ref sub)
+                        self.unify_d(elem, a, tparams, module, ref sub, depth + 1)
                     case _:
                         pass
             case TypeExpr.Map(key, val, _):
                 match actual:
                     case Ty.Map(k, v):
-                        self.unify(key, k, tparams, module, ref sub)
-                        self.unify(val, v, tparams, module, ref sub)
+                        self.unify_d(key, k, tparams, module, ref sub, depth + 1)
+                        self.unify_d(val, v, tparams, module, ref sub, depth + 1)
                     case _:
                         pass
             case TypeExpr.Tuple(elems, _):
@@ -8404,7 +9339,7 @@ struct Checker:
                     case Ty.Tuple(ts):
                         if len(elems) == len(ts):
                             for i in 0..len(ts):
-                                self.unify(elems[i], ts[i], tparams, module, ref sub)
+                                self.unify_d(elems[i], ts[i], tparams, module, ref sub, depth + 1)
                     case _:
                         pass
 
@@ -8469,19 +9404,25 @@ struct Checker:
 
     # Whether `t` has the shape of declared type `te` (ignoring what the parameters stand for).
     fn fits(self, te: TypeExpr, t: Ty, module: int) -> bool:
-        if t.is_error():
+        return self.fits_d(te, t, module, 0)
+
+    fn fits_d(self, te: TypeExpr, t: Ty, module: int, depth: int) -> bool:
+        if t.is_error() or depth > 32:
             return true
         match te:
             case TypeExpr.Array(elem, _):
                 match t:
                     case Ty.Array(e):
-                        return self.fits(elem, e, module)
+                        return self.fits_d(elem, e, module, depth + 1)
                     case _:
                         return false
             case TypeExpr.Map(key, val, _):
                 match t:
                     case Ty.Map(k, v):
-                        return self.fits(key, k, module) and self.fits(val, v, module)
+                        return (
+                            self.fits_d(key, k, module, depth + 1)
+                            and self.fits_d(val, v, module, depth + 1)
+                        )
                     case _:
                         return false
             case TypeExpr.Tuple(elems, _):
@@ -8490,12 +9431,18 @@ struct Checker:
                         if len(ts) != len(elems):
                             return false
                         for i in 0..len(ts):
-                            if not self.fits(elems[i], ts[i], module):
+                            if not self.fits_d(elems[i], ts[i], module, depth + 1):
                                 return false
                         return true
                     case _:
                         return false
             case TypeExpr.Named(path, args, _):
+                match self.item_at(module, path):
+                    case Some(Item.Alias(aid)):
+                        let al = self.aliases[aid]
+                        return self.fits_d(al.ty, t, al.module, depth + 1)
+                    case _:
+                        pass
                 if len(args) == 0:
                     return true
                 match (self.item_at(module, path), self.origin(t)):
@@ -8503,7 +9450,7 @@ struct Checker:
                         if tid != x:
                             return false
                         for i in 0..min(len(args), len(xs)):
-                            if not self.fits(args[i], xs[i], module):
+                            if not self.fits_d(args[i], xs[i], module, depth + 1):
                                 return false
                         return true
                     case _:
@@ -8605,7 +9552,7 @@ struct Checker:
                     out.push(Ty.Error)
         return out
 
-    # `Name[args]` as an expression, when `Name` is a generic type.
+    # `Name[args]` as an expression, when `Name` is a generic type or type alias.
     fn applied_type(ref self, e: Expr) -> Option[Ty]:
         match e.kind:
             case ExprKind.Index(b, idx):
@@ -8614,6 +9561,12 @@ struct Checker:
                         let args = self.type_args(idx)
                         return Some(self.apply(tid, args, e.span))
                     case _:
+                        pass
+                match self.alias_item(b):
+                    case Some(aid):
+                        let args = self.type_args(idx)
+                        return Some(self.resolve_alias_tys(aid, args, e.span))
+                    case None:
                         return None
             case _:
                 return None
@@ -8632,7 +9585,7 @@ struct Checker:
             case Some(id):
                 res = CallRes.Fn(id)
                 let sig = self.info.fns[id]
-                return self.check_args(sig, ref args, span, 0)
+                return self.check_args(id, sig, ref args, span, 0)
             case None:
                 return Ty.Error
 
@@ -8682,7 +9635,16 @@ struct Checker:
                     sub.push(None)
                 var map: [Option[int]] = []
                 for i in 0..len(args):
-                    map.push(Some(i + first))
+                    match args[i].name:
+                        case Some((n, _)):
+                            var pos: Option[int] = None
+                            for k in first..len(g.decl.params):
+                                if g.decl.params[k].name == n:
+                                    pos = Some(k)
+                                    break
+                            map.push(pos)
+                        case None:
+                            map.push(Some(i + first))
                 sub = self.infer(tparams, g.module, sub, params, g.decl.ret, ref args, map, exp)
         let s = "" if len(free) == 1 else "s"
         let recv = "x." if first > 0 else ""
@@ -8731,9 +9693,22 @@ struct Checker:
                         pass
             case None:
                 pass
+        if len(args) > 0 and args[0].is_spread:
+            let bt = self.check_expr(ref args[0].expr, exp)
+            match self.origin(bt):
+                case Some((t, a)):
+                    if t == tid:
+                        for j in 0..min(len(seed), len(a)):
+                            if seed[j].is_none():
+                                seed[j] = Some(a[j])
+                case None:
+                    pass
         let params: [Option[TypeExpr]] = [Some(f.ty) for f in fields]
         var map: [Option[int]] = []
         for i, a in enumerate(args):
+            if a.is_spread:
+                map.push(None)
+                continue
             match a.name:
                 case Some((n, _)):
                     var pos: Option[int] = None
@@ -9504,7 +10479,11 @@ fn stmt_terminates(s: Stmt) -> bool:
                 case _:
                     return false
         case StmtKind.ExprStmt(e):
+            if e.ty == Ty.Never:
+                return true
             match e.kind:
+                case ExprKind.Match(_, cases):
+                    return len(cases) > 0 and all(block_terminates(c.body) for c in cases)
                 case ExprKind.Call(_, _):
                     match e.cres:
                         case CallRes.Builtin(Builtin.Panic) | CallRes.Builtin(Builtin.Exit):
@@ -9514,6 +10493,59 @@ fn stmt_terminates(s: Stmt) -> bool:
                 case _:
                     return false
         case _:
+            return false
+
+fn block_diverges(b: Block) -> bool:
+    return any(stmt_diverges(s) for s in b.stmts)
+
+fn stmt_diverges(s: Stmt) -> bool:
+    match s.kind:
+        case StmtKind.Return(_) | StmtKind.Break | StmtKind.Continue:
+            return true
+        case StmtKind.If(branches, els):
+            match els:
+                case Some(e):
+                    return all(block_diverges(b.1) for b in branches) and block_diverges(e)
+                case None:
+                    return false
+        case StmtKind.Match(_, cases):
+            return len(cases) > 0 and all(block_diverges(c.body) for c in cases)
+        case StmtKind.While(cond, _, body):
+            match cond.kind:
+                case ExprKind.Bool(true):
+                    return not block_has_break(body)
+                case _:
+                    return false
+        case StmtKind.ExprStmt(e):
+            if e.ty == Ty.Never:
+                return true
+            match e.kind:
+                case ExprKind.Match(_, cases):
+                    return len(cases) > 0 and all(block_diverges(c.body) for c in cases)
+                case ExprKind.Call(_, _):
+                    match e.cres:
+                        case CallRes.Builtin(Builtin.Panic) | CallRes.Builtin(Builtin.Exit):
+                            return true
+                        case _:
+                            return false
+                case _:
+                    return false
+        case _:
+            return false
+
+fn expr_has_break(e: Expr) -> bool:
+    match e.kind:
+        case ExprKind.Match(scrut, cases):
+            if expr_has_break(scrut):
+                return true
+            for c in cases:
+                if block_has_break(c.body):
+                    return true
+            return false
+        case _:
+            for ch in children(e):
+                if expr_has_break(ch):
+                    return true
             return false
 
 fn block_has_break(b: Block) -> bool:
@@ -9533,8 +10565,13 @@ fn block_has_break(b: Block) -> bool:
             case StmtKind.Match(_, cases):
                 if any(block_has_break(c.body) for c in cases):
                     return true
+            case StmtKind.LetElse(_, _, els):
+                if block_has_break(els):
+                    return true
             case _:
-                pass
+                for ex in stmt_exprs(s):
+                    if expr_has_break(ex):
+                        return true
     return false
 
 # Python spellings we don't use, and what to write instead.
