@@ -5,6 +5,46 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) 
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-09
+Language ergonomics, stdlib helpers, and faster native dev builds and test sharding.
+
+### Added
+- Type aliases (`type Id = int`, `type Pair[T] = (T, T)`), including generic
+  aliases, expanded at type-check time and usable in annotations, signatures,
+  struct fields and module imports.
+- Default parameter values (`fn connect(host: str, port: int = 8080)`), named
+  arguments (`connect("example.com", timeout=5)`), and default struct field
+  values (`struct Config: port: int = 8080`).
+- Struct update syntax (`Point(..p, x=10)`) to copy a struct while overriding
+  named fields without mutating the original.
+- Pattern-binding control flow: `if let Pat = expr:` (with optional `else:`),
+  `while let Pat = expr:`, and `let Pat = expr else:` (whose `else` branch
+  must diverge via `return`, `break`, `continue`, `panic` or `exit`).
+- `match` as an expression (`let s = match x: case ...: val`), returning a
+  value from every arm.
+- `zip(a, b)` for lockstep iteration over two arrays up to the shorter length.
+- Map comprehensions (`{k: v for x in xs}`, with optional `if` filter).
+- Filtered parallel comprehensions (`par [expr for x in xs if cond]`).
+- Endian byte conversion methods on fixed-width integers (`to_le_bytes`,
+  `to_be_bytes`, `from_le_bytes`, `from_be_bytes` on `u16`/`i16`/`u32`/`i32`/
+  `u64`/`i64`/`u128`/`i128` and `int`), with length checks proven away when
+  the slice length is known.
+- `brine test --shard <i/n>` to deterministically partition a test run across
+  multiple machines or CI jobs.
+
+### Changed
+- Native register allocation caps its interference matrix at the 2,048 most-used
+  candidates per function, and `compiler/explain.br` uses multiline string
+  literals instead of ~1,400 runtime concatenations — cutting dev builds of
+  large straight-line functions (and the compiler itself) by an order of
+  magnitude.
+- `BRINE_VERIFY_IR=1` verifies functions in parallel and checks post-SSA IR
+  directly inside the x86-64 and AArch64 backends without optimizing twice.
+
+### Fixed
+- Fixed a verifier panic when checking `Option.None` in a module that also
+  defines a generic enum.
+
 ## [0.9.2] - 2026-11-09
 Fixes for what twelve real projects found in 0.9.1 (the 0.9.1 stress lab).
 
@@ -592,7 +632,8 @@ The first version.
 - The compiler is written in brine and builds itself; `bootstrap/brinec.c` builds it
   from scratch with only a C compiler.
 
-[Unreleased]: https://github.com/brinelang/brine/compare/v0.9.2...HEAD
+[Unreleased]: https://github.com/brinelang/brine/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/brinelang/brine/compare/v0.9.2...v0.10.0
 [0.9.2]: https://github.com/brinelang/brine/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/brinelang/brine/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/brinelang/brine/compare/v0.8.0...v0.9.0
