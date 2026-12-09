@@ -17,8 +17,8 @@
 # `{rc, tag, union}` (see `BoxLay`); other enums are int32.
 from diag import Span, SourceMap
 from types import Ty, IntTy, FloatTy, Res, CallRes, Builtin, StrM, Reducer, WorldOp, OsOp, LocalInfo, LocalKind, int_ty, NumM
-from ast import BinOp, CmpOp, UnOp, FSeg, Arg, Comp, Expr, ExprKind, LetPat, Pattern, PatKind, Case, Stmt, StmtKind, Block, FnDecl, Program
-from ast import FmtSpec, parse_fmt_spec, children, left_chain, left_spine, stmt_exprs, stmt_blocks, local_of, lvalue_root
+from ast import BinOp, CmpOp, UnOp, FSeg, Arg, CompKind, Comp, Expr, ExprKind, LetPat, Pattern, PatKind, Case, Stmt, StmtKind, Block, FnDecl, Program
+from ast import FmtSpec, parse_fmt_spec, children, left_chain, left_spine, stmt_exprs, stmt_blocks, local_of, lvalue_root, or_split_pat
 from info import ProgramInfo, ConstVal, TryKind, try_kind, mangle_module, PRELUDE, RT
 from num import u128_bits
 from ir import K, Op, Func, Data, Reloc, Module, FB, KFunc, new_func, le_bytes, str_bytes, f64_bits, f32_bits
@@ -3223,6 +3223,8 @@ struct Lower:
                 self.cx.fb.place(end)
             case StmtKind.Match(scrut, cases):
                 self.match_stmt(scrut, cases)
+            case StmtKind.LetElse(pat, init, els):
+                self.let_else_stmt(pat, init, els)
             case StmtKind.While(cond, _, body):
                 if self.twin_while(s, cond, body):
                     return
@@ -3830,7 +3832,7 @@ struct Lower:
                 match e.cres:
                     case CallRes.Ctor(sid):
                         let fields = self.info.structs[sid].fields
-                        if len(args) != len(fields) or len(fields) == 0:
+                        if len(args) != len(fields) or len(fields) == 0 or args[0].is_spread:
                             return None
                         slots = self.arg_slots(args, fields)
                         for i, a in enumerate(args):
@@ -5336,6 +5338,174 @@ struct Lower:
         self.cx.fb.place(end)
         self.pop_scope()
 
+    fn let_else_stmt(ref self, pat: Pattern, init: Expr, els: Block):
+        let ty = init.ty
+        self.push_frame()
+        var v = -1
+        if self.fixed_local(init):
+            v = self.expr(init)
+            self.pop_frame()
+        else:
+            let o = self.owned(init)
+            v = self.detach(o, ty)
+            self.pop_frame()
+            # Keep `v` alive in the enclosing block scope so bound variables can borrow from it
+            # and early exits inside `els` release it automatically.
+            self.add_owned(v, ty)
+        let alts = or_split_pat(pat)
+        let ok = self.cx.fb.label()
+        let fail = self.cx.fb.label()
+        if len(alts) == 1:
+            self.pat_test(alts[0], v, ty, fail)
+            self.pat_bind(alts[0], v, ty)
+            self.cx.fb.jmp(ok)
+        else:
+            var locs: {int: bool} = {}
+            pat_locals(pat, ref locs)
+            for l in locs.keys():
+                self.new_local(l, self.flocals[l].ty)
+            for q in alts:
+                let next = self.cx.fb.label()
+                self.pat_test(q, v, ty, next)
+                self.pat_store(q, v, ty)
+                self.cx.fb.jmp(ok)
+                self.cx.fb.place(next)
+            self.cx.fb.jmp(fail)
+        self.cx.fb.place(fail)
+        self.block(els)
+        if not self.cx.fb.ends():
+            self.cx.fb.unreachable()
+        self.cx.fb.place(ok)
+
+    # Like `pat_bind`, storing into already-allocated slots (for `or` patterns in `let ... else`).
+    fn pat_store(ref self, p: Pattern, v: int, ty: Ty):
+        match p.kind:
+            case PatKind.Bind(_):
+                let home = self.local_ptr(p.local)
+                self.st(home, 0, ty, v)
+            case PatKind.Tuple(ps):
+                match ty:
+                    case Ty.Tuple(ts):
+                        for i, q in enumerate(ps):
+                            if self.pat_binds(q):
+                                let x = self.ld(v, self.field_off(ty, i), ts[i])
+                                self.pat_store(q, x, ts[i])
+                    case _:
+                        pass
+            case PatKind.Variant(_, _):
+                match p.vres:
+                    case Some((eid, vi)):
+                        let fts = self.info.enums[eid].variants[vi].fields
+                        for i in 0..min(len(p.fields), len(fts)):
+                            if self.pat_binds(p.fields[i]):
+                                let x = self.ld(v, self.vfield_off(eid, vi, i), fts[i].1)
+                                self.pat_store(p.fields[i], x, fts[i].1)
+                    case None:
+                        pass
+            case _:
+                pass
+
+    fn match_expr(ref self, scrut: Expr, cases: [Case], e: Expr) -> int:
+        let ty = scrut.ty
+        let rty = e.ty
+        let m = self.managed(rty)
+        let has_val = rty != Ty.Unit and rty != Ty.Never
+        let res = self.cx.fb.vreg(self.kind(rty)) if has_val else self.unit()
+        self.push_scope()
+        self.push_frame()
+        var v = -1
+        var parts: [Expr] = []
+        match scrut.kind:
+            case ExprKind.Tuple(es):
+                if len(es) > 0 and any(self.fixed_local(x) for x in es):
+                    parts = es
+            case _:
+                pass
+        if self.fixed_local(scrut):
+            v = self.expr(scrut)
+            self.pop_frame()
+        elif len(parts) > 0:
+            var vals: [int] = []
+            for x in parts:
+                vals.push(self.expr(x))
+            let ts = self.field_tys(ty)
+            var mine: [bool] = []
+            for i, x in enumerate(parts):
+                let fixed = self.fixed_local(x)
+                mine.push(not fixed)
+                if not fixed:
+                    vals[i] = self.own(vals[i], ts[i])
+            let lay = self.lay(ty)
+            v = self.cx.fb.temp_mem(lay.size, lay.align)
+            for i, x in enumerate(ts):
+                self.st(v, self.field_off(ty, i), x, vals[i])
+            self.pop_frame()
+            for i, x in enumerate(ts):
+                if mine[i]:
+                    let xv = self.ld(v, self.field_off(ty, i), x)
+                    self.add_owned(xv, x)
+        else:
+            let o = self.owned(scrut)
+            v = self.detach(o, ty)
+            self.pop_frame()
+            self.add_owned(v, ty)
+        let end = self.cx.fb.label()
+        for c in cases:
+            let next = self.cx.fb.label()
+            self.pat_test(c.pat, v, ty, next)
+            self.pat_bind(c.pat, v, ty)
+            match c.guard:
+                case Some(g):
+                    self.push_frame()
+                    let gv = self.expr(g)
+                    self.pop_frame()
+                    self.cx.fb.brnot(gv, next)
+                case None:
+                    pass
+            let n = len(c.body.stmts)
+            var is_tail = false
+            if has_val and n > 0:
+                match c.body.stmts[n - 1].kind:
+                    case StmtKind.ExprStmt(_):
+                        is_tail = true
+                    case _:
+                        pass
+            if is_tail:
+                self.push_scope()
+                for i in 0..n - 1:
+                    self.stmt(c.body.stmts[i])
+                    if self.cx.fb.ends():
+                        break
+                if not self.cx.fb.ends():
+                    match c.body.stmts[n - 1].kind:
+                        case StmtKind.ExprStmt(tail):
+                            self.push_frame()
+                            if tail.ty == Ty.Never:
+                                self.expr(tail)
+                                self.pop_frame()
+                                self.pop_scope()
+                                self.cx.fb.unreachable()
+                            else:
+                                var av = self.owned(tail) if m else self.expr(tail)
+                                if not m:
+                                    av = self.detach(av, rty)
+                                self.cx.fb.mov(res, av)
+                                self.pop_frame()
+                                self.pop_scope()
+                        case _:
+                            self.pop_scope()
+                else:
+                    self.pop_scope()
+            else:
+                self.block(c.body)
+            if not self.cx.fb.ends():
+                self.cx.fb.jmp(end)
+            self.cx.fb.place(next)
+        self.cx.fb.unreachable()
+        self.cx.fb.place(end)
+        self.pop_scope()
+        return self.temp(res, rty) if has_val else self.unit()
+
     # A `let` variable, a by-value parameter or the element of a `for` loop:
     # nothing can change it while it is in scope.
     fn fixed_local(self, e: Expr) -> bool:
@@ -5737,6 +5907,8 @@ struct Lower:
                 self.pop_frame()
                 self.cx.fb.place(end)
                 return self.temp(t, e.ty)
+            case ExprKind.Match(scrut, cases):
+                return self.match_expr(scrut, cases, e)
             case ExprKind.Call(_, args):
                 match e.cres:
                     case CallRes.Fn(id):
@@ -5956,6 +6128,8 @@ struct Lower:
                         pass
                 return self.temp(t, e.ty)
             case ExprKind.Comp(c):
+                if c.kind == CompKind.Map:
+                    return self.seq_map(c, e)
                 if c.par:
                     return self.par_list(c, e)
                 return self.seq_list(c, e)
@@ -6344,6 +6518,9 @@ struct Lower:
                     if self.bret_place(scrut, roots):
                         for c in cases:
                             pat_locals(c.pat, ref roots)
+                case StmtKind.LetElse(pat, init, _):
+                    if self.bret_place(init, roots):
+                        pat_locals(pat, ref roots)
                 case StmtKind.For(_, _, _, iter, _, _, is_par):
                     match iter.ty:
                         case Ty.Array(_):
@@ -6426,7 +6603,7 @@ struct Lower:
             case ExprKind.Call(_, args):
                 match e.cres:
                     case CallRes.Ctor(_):
-                        return all(self.const_expr(a.expr) for a in args)
+                        return all(not a.is_spread and self.const_expr(a.expr) for a in args)
                     case CallRes.Variant(eid, _):
                         return self.inl_e(eid) and all(self.const_expr(a.expr) for a in args)
                     case _:
@@ -6590,6 +6767,18 @@ struct Lower:
         let slots = self.arg_slots(args, fields)
         let lay = self.lay(e.ty)
         let t = self.cx.fb.temp_mem(lay.size, lay.align)
+        if len(args) > 0 and args[0].is_spread:
+            self.cx.fb.copy(t, owned[0], lay.size)
+            for i in 1..len(owned):
+                let idx = slots[i]
+                if idx < len(fields):
+                    let off = self.field_off(e.ty, idx)
+                    let fty = fields[idx].1
+                    if self.managed(fty):
+                        let old = self.ld(t, off, fty)
+                        self.release(old, fty)
+                    self.st(t, off, fty, owned[i])
+            return self.temp(t, e.ty)
         if len(fields) == 0:
             self.cx.fb.zero(t, lay.size)
         for i, v in enumerate(owned):
@@ -6820,6 +7009,82 @@ struct Lower:
                 let p = self.cx.fb.temp_mem(k.size(), k.size())
                 self.cx.fb.store(p, 0, u)
                 return self.cx.fb.load(k, p, 0)
+            case Builtin.FromLeBytes | Builtin.FromBeBytes:
+                let be = b == Builtin.FromBeBytes
+                var ik = IntTy.I64
+                match e.ty:
+                    case Ty.Int(k):
+                        ik = k
+                    case _:
+                        pass
+                let kk = int_kind(ik)
+                let w = ik.bits()
+                let nb = w / 8
+                var uk = K.U64
+                match w:
+                    case 8:
+                        uk = K.U8
+                    case 16:
+                        uk = K.U16
+                    case 32:
+                        uk = K.U32
+                    case 128:
+                        uk = K.U128
+                    case _:
+                        pass
+                let a = self.expr(args[0].expr)
+                if e.checked and not self.rt_body:
+                    let n = self.cx.fb.load(K.I64, a, 8)
+                    let want = self.cx.fb.konst(K.I64, nb)
+                    let ok = self.cx.fb.cmp(Op.Eq, n, want)
+                    let pass_bb = self.cx.fb.label()
+                    self.cx.fb.br(ok, pass_bb)
+                    let suf = "" if nb == 1 else "s"
+                    let msg = (
+                        f"from_be_bytes expects {nb} byte{suf}"
+                        if be
+                        else f"from_le_bytes expects {nb} byte{suf}"
+                    )
+                    self.panic_at(e.span, msg)
+                    self.cx.fb.place(pass_bb)
+                let data = self.cx.fb.load(K.Ptr, a, 48)
+                if w == 128:
+                    var lo = self.cx.fb.konst(K.U64, 0)
+                    var hi = self.cx.fb.konst(K.U64, 0)
+                    for bi in 0..16:
+                        let off = (15 - bi) if be else bi
+                        let bv = self.cx.fb.load(K.U8, data, off)
+                        let b64 = self.cx.fb.conv(K.U64, bv)
+                        let sh = (bi % 8) * 8
+                        let part = (
+                            self.cx.fb.bin(Op.Shl, K.U64, b64, self.cx.fb.konst(K.U64, sh))
+                            if sh > 0
+                            else b64
+                        )
+                        if bi < 8:
+                            lo = part if bi == 0 else self.cx.fb.bin(Op.Or, K.U64, lo, part)
+                        else:
+                            hi = part if bi == 8 else self.cx.fb.bin(Op.Or, K.U64, hi, part)
+                    let lo128 = self.cx.fb.conv(K.U128, lo)
+                    let hi128_0 = self.cx.fb.conv(K.U128, hi)
+                    let s64 = self.cx.fb.konst(K.U128, 64)
+                    let hi128 = self.cx.fb.bin(Op.Shl, K.U128, hi128_0, s64)
+                    let u128v = self.cx.fb.bin(Op.Or, K.U128, lo128, hi128)
+                    return self.cx.fb.conv(kk, u128v) if kk != K.U128 else u128v
+                var acc = self.cx.fb.konst(K.U64, 0)
+                for bi in 0..nb:
+                    let off = (nb - 1 - bi) if be else bi
+                    let bv = self.cx.fb.load(K.U8, data, off)
+                    let b64 = self.cx.fb.conv(K.U64, bv)
+                    let sh = bi * 8
+                    let part = (
+                        self.cx.fb.bin(Op.Shl, K.U64, b64, self.cx.fb.konst(K.U64, sh))
+                        if sh > 0
+                        else b64
+                    )
+                    acc = part if bi == 0 else self.cx.fb.bin(Op.Or, K.U64, acc, part)
+                let u = self.cx.fb.conv(uk, acc) if uk != K.U64 else acc
+                return self.cx.fb.conv(kk, u) if kk != uk else u
             case Builtin.FromUtf8:
                 let a = self.expr(args[0].expr)
                 let outp = self.null_slot()
@@ -7012,6 +7277,57 @@ struct Lower:
                 self.cx.fb.jmp(head)
                 self.cx.fb.place(out)
                 return t
+            case Builtin.Zip:
+                let a = self.expr(args[0].expr)
+                let b_arr = self.expr(args[1].expr)
+                let el = e.ty.elem()
+                var ta = Ty.Error
+                var tb = Ty.Error
+                match el:
+                    case Ty.Tuple(ts):
+                        ta = ts[0]
+                        tb = ts[1]
+                    case _:
+                        pass
+                let loc = self.loc(e.span)
+                let na = self.cx.fb.load(K.I64, a, 8)
+                let nb = self.cx.fb.load(K.I64, b_arr, 8)
+                let n = self.cx.fb.vreg(K.I64)
+                let alt = self.cx.fb.cmp(Op.Lt, na, nb)
+                let use_b = self.cx.fb.label()
+                let done_n = self.cx.fb.label()
+                self.cx.fb.brnot(alt, use_b)
+                self.cx.fb.mov(n, na)
+                self.cx.fb.jmp(done_n)
+                self.cx.fb.place(use_b)
+                self.cx.fb.mov(n, nb)
+                self.cx.fb.place(done_n)
+                let t = self.new_arr(el, n, loc)
+                self.register(t, e.ty)
+                let src_a = self.cx.fb.load(K.Ptr, a, 48)
+                let src_b = self.cx.fb.load(K.Ptr, b_arr, 48)
+                let dst = self.cx.fb.load(K.Ptr, t, 48)
+                let i = self.cx.fb.konst(K.I64, 0)
+                let one = self.cx.fb.konst(K.I64, 1)
+                let head = self.cx.fb.label()
+                let out = self.cx.fb.label()
+                self.cx.fb.place(head)
+                let more = self.cx.fb.cmp(Op.Lt, i, n)
+                self.cx.fb.brnot(more, out)
+                let p = self.cx.fb.elem(dst, i, self.lay(el).size)
+                let pa = self.cx.fb.elem(src_a, i, self.lay(ta).size)
+                let va = self.ld(pa, 0, ta)
+                self.st(p, self.field_off(el, 0), ta, va)
+                self.retain(va, ta)
+                let pb = self.cx.fb.elem(src_b, i, self.lay(tb).size)
+                let vb = self.ld(pb, 0, tb)
+                self.st(p, self.field_off(el, 1), tb, vb)
+                self.retain(vb, tb)
+                let i2 = self.cx.fb.bin(Op.Add, K.I64, i, one)
+                self.cx.fb.mov(i, i2)
+                self.cx.fb.jmp(head)
+                self.cx.fb.place(out)
+                return t
             case Builtin.ReadFile:
                 let p = self.expr(args[0].expr)
                 let outp = self.null_slot()
@@ -7120,6 +7436,43 @@ struct Lower:
                 let c = self.cx.fb.bin(Op.Shr if left else Op.Shl, uk, u, t)
                 let res = self.cx.fb.bin(Op.Or, uk, a, c)
                 return self.cx.fb.conv(kk, res) if kk != uk else res
+            case NumM.ToLeBytes | NumM.ToBeBytes:
+                let be = m == NumM.ToBeBytes
+                let nb = w / 8
+                let loc = self.loc(e.span)
+                let nb_k = self.cx.fb.konst(K.I64, nb)
+                let res = self.new_arr(Ty.Int(IntTy.U8), nb_k, loc)
+                self.register(res, e.ty)
+                let data = self.cx.fb.load(K.Ptr, res, 48)
+                let u0 = self.cx.fb.conv(uk, x) if kk != uk else x
+                if w == 128:
+                    let lo = self.cx.fb.conv(K.U64, u0)
+                    let s64 = self.cx.fb.konst(K.U128, 64)
+                    let hi = self.cx.fb.conv(K.U64, self.cx.fb.bin(Op.Shr, K.U128, u0, s64))
+                    for bi in 0..16:
+                        let src = lo if bi < 8 else hi
+                        let sh = (bi % 8) * 8
+                        let v64 = (
+                            self.cx.fb.bin(Op.Shr, K.U64, src, self.cx.fb.konst(K.U64, sh))
+                            if sh > 0
+                            else src
+                        )
+                        let bv = self.cx.fb.conv(K.U8, v64)
+                        let off = (15 - bi) if be else bi
+                        self.cx.fb.store(data, off, bv)
+                else:
+                    let u = self.cx.fb.conv(K.U64, u0) if uk != K.U64 else u0
+                    for bi in 0..nb:
+                        let sh = bi * 8
+                        let v64 = (
+                            self.cx.fb.bin(Op.Shr, K.U64, u, self.cx.fb.konst(K.U64, sh))
+                            if sh > 0
+                            else u
+                        )
+                        let bv = self.cx.fb.conv(K.U8, v64)
+                        let off = (nb - 1 - bi) if be else bi
+                        self.cx.fb.store(data, off, bv)
+                return res
             case _:
                 # count_ones, leading_zeros, trailing_zeros; all `w` for 0
                 var nm = "popcnt"
@@ -7781,6 +8134,29 @@ struct Lower:
                 self.pop_frame()
                 self.loop_close(dom, lc)
                 return res
+
+    fn seq_map(ref self, c: Comp, e: Expr) -> int:
+        let mt = self.map_ty(e.ty)
+        let res = self.cx.fb.call(K.Ptr, "brine_map_new", [mt])
+        self.register(res, e.ty)
+        let home = self.addr_of(res, e.ty)
+        let dom = self.domain(c.iter, false)
+        let lc = self.loop_open(dom, e.local)
+        match c.filter:
+            case Some(flt):
+                self.emit_filter(flt, lc.cont)
+            case None:
+                pass
+        self.push_frame()
+        let ke = c.key.unwrap()
+        let vals = self.owned_all([ke, c.body])
+        let ks = self.addr_of(vals[0], ke.ty)
+        let vs = self.addr_of(vals[1], c.body.ty)
+        self.cx.fb.call_void("brine_map_set", [home, ks, vs])
+        self.cx.fb.load_to(res, home, 0)
+        self.pop_frame()
+        self.loop_close(dom, lc)
+        return res
 
     fn reduce(ref self, r: Reducer, arg: Expr, e: Expr) -> int:
         match arg.kind:
@@ -8519,6 +8895,11 @@ struct Lower:
         self.lift_exit(saved)
 
     fn par_list(ref self, c: Comp, e: Expr) -> int:
+        match c.filter:
+            case Some(flt):
+                return self.par_list_filtered(c, flt, e)
+            case None:
+                pass
         let loc = self.loc(e.span)
         let dom = self.domain(c.iter, false)
         let n = self.dom_count(dom, e.span)
@@ -8541,6 +8922,108 @@ struct Lower:
         let p = self.cx.fb.elem(data, lc.i, self.lay(el).size)
         self.st(p, 0, el, v)
         self.pop_frame()
+        self.chunk_close(lc)
+        self.lift_exit(saved)
+        return res
+
+    # Filtered `par [body for x in iter if flt]`: parallel pass fills `(flags, raw)`
+    # slots without element destructors on `raw`, then a deterministic sequential
+    # pass moves kept elements into the final array in index order.
+    fn par_list_filtered(ref self, c: Comp, flt: Expr, e: Expr) -> int:
+        let loc = self.loc(e.span)
+        let dom = self.domain(c.iter, false)
+        let n = self.dom_count(dom, e.span)
+        let el = c.body.ty
+        let esz = self.lay(el).size
+        let flags = self.new_arr(Ty.Int(IntTy.U8), n, loc)
+        let null = self.cx.fb.konst(K.Ptr, 0)
+        let sz = self.cx.fb.konst(K.I64, esz)
+        let n64 = self.cx.fb.conv(K.I64, n)
+        let raw = self.cx.fb.call(K.Ptr, "brine_arr_new", [n64, sz, null, null, loc])
+        var extra = self.dom_fields(dom)
+        extra.push(("flags", Ty.Str, flags))
+        extra.push(("raw", Ty.Str, raw))
+        let pc = self.par_ctx(e.caps, extra)
+        self.par_launch(pc, 1, n, [], e.span)
+
+        # Pass 2: count kept elements
+        let fdata = self.cx.fb.load(K.Ptr, flags, 48)
+        let rdata = self.cx.fb.load(K.Ptr, raw, 48)
+        let one = self.cx.fb.konst(K.I64, 1)
+        let z8 = self.cx.fb.konst(K.U8, 0)
+        let kept = self.cx.fb.konst(K.I64, 0)
+        let ci = self.cx.fb.konst(K.I64, 0)
+        let chead = self.cx.fb.label()
+        let cskip = self.cx.fb.label()
+        let cend = self.cx.fb.label()
+        self.cx.fb.place(chead)
+        let cmore = self.cx.fb.cmp(Op.Lt, ci, n64)
+        self.cx.fb.brnot(cmore, cend)
+        let fp = self.cx.fb.elem(fdata, ci, 1)
+        let fv = self.cx.fb.load(K.U8, fp, 0)
+        let nz = self.cx.fb.cmp(Op.Ne, fv, z8)
+        self.cx.fb.brnot(nz, cskip)
+        let k2 = self.cx.fb.bin(Op.Add, K.I64, kept, one)
+        self.cx.fb.mov(kept, k2)
+        self.cx.fb.place(cskip)
+        let ci2 = self.cx.fb.bin(Op.Add, K.I64, ci, one)
+        self.cx.fb.mov(ci, ci2)
+        self.cx.fb.jmp(chead)
+        self.cx.fb.place(cend)
+
+        # Gather kept elements in exact index order (moving ownership from `raw` to `res`)
+        let res = self.new_arr(el, kept, loc)
+        self.register(res, e.ty)
+        let dst = self.cx.fb.load(K.Ptr, res, 48)
+        let gi = self.cx.fb.konst(K.I64, 0)
+        let pos = self.cx.fb.konst(K.I64, 0)
+        let ghead = self.cx.fb.label()
+        let gskip = self.cx.fb.label()
+        let gend = self.cx.fb.label()
+        self.cx.fb.place(ghead)
+        let gmore = self.cx.fb.cmp(Op.Lt, gi, n64)
+        self.cx.fb.brnot(gmore, gend)
+        let gfp = self.cx.fb.elem(fdata, gi, 1)
+        let gfv = self.cx.fb.load(K.U8, gfp, 0)
+        let gnz = self.cx.fb.cmp(Op.Ne, gfv, z8)
+        self.cx.fb.brnot(gnz, gskip)
+        let sp = self.cx.fb.elem(rdata, gi, esz)
+        let dp = self.cx.fb.elem(dst, pos, esz)
+        self.cx.fb.copy(dp, sp, esz)
+        let p2 = self.cx.fb.bin(Op.Add, K.I64, pos, one)
+        self.cx.fb.mov(pos, p2)
+        self.cx.fb.place(gskip)
+        let gi2 = self.cx.fb.bin(Op.Add, K.I64, gi, one)
+        self.cx.fb.mov(gi, gi2)
+        self.cx.fb.jmp(ghead)
+        self.cx.fb.place(gend)
+        self.cx.fb.rt_void("brine_arr_release", [flags])
+        self.cx.fb.rt_void("brine_arr_release", [raw])
+
+        # Pass 1 lifted worker
+        let saved = self.lift_enter(f"br_par_{pc.id}", [K.Ptr, K.I64, K.I64, K.I64], pc, e.caps, [])
+        let lc = self.chunk_open(dom, pc, e.local)
+        let wfl = self.cx.fb.load(K.Ptr, 0, pc.off("flags"))
+        let wfdata = self.cx.fb.load(K.Ptr, wfl, 48)
+        let wfp = self.cx.fb.elem(wfdata, lc.i, 1)
+        let wskip = self.cx.fb.label()
+        self.push_frame()
+        let cond = self.expr(flt)
+        self.pop_frame()
+        self.cx.fb.brnot(cond, wskip)
+        let one8 = self.cx.fb.konst(K.U8, 1)
+        self.cx.fb.store(wfp, 0, one8)
+        self.push_frame()
+        let v = self.owned(c.body)
+        let wr = self.cx.fb.load(K.Ptr, 0, pc.off("raw"))
+        let wrdata = self.cx.fb.load(K.Ptr, wr, 48)
+        let wp = self.cx.fb.elem(wrdata, lc.i, esz)
+        self.st(wp, 0, el, v)
+        self.pop_frame()
+        self.cx.fb.jmp(lc.cont)
+        self.cx.fb.place(wskip)
+        let zero8 = self.cx.fb.konst(K.U8, 0)
+        self.cx.fb.store(wfp, 0, zero8)
         self.chunk_close(lc)
         self.lift_exit(saved)
         return res
@@ -9024,6 +9507,8 @@ struct BoundsUse:
             case StmtKind.Match(_, cases):
                 for c in cases:
                     pat_locals(c.pat, ref self.decl)
+            case StmtKind.LetElse(pat, _, _):
+                pat_locals(pat, ref self.decl)
             case _:
                 pass
         for e in stmt_exprs(s):
@@ -9083,6 +9568,17 @@ struct BoundsUse:
                         self.target(a.expr)
             case ExprKind.Comp(_):
                 self.par = true
+                return
+            case ExprKind.Match(scrut, cases):
+                self.expr(scrut)
+                for c in cases:
+                    pat_locals(c.pat, ref self.decl)
+                    match c.guard:
+                        case Some(g):
+                            self.expr(g)
+                        case None:
+                            pass
+                    self.block(c.body)
                 return
             case _:
                 pass
@@ -9232,6 +9728,17 @@ struct IndexUse:
                     case None:
                         pass
                 return
+            case ExprKind.Match(scrut, cases):
+                self.expr(scrut)
+                for c in cases:
+                    self.pat(c.pat)
+                    match c.guard:
+                        case Some(g):
+                            self.expr(g)
+                        case None:
+                            pass
+                    self.block(c.body)
+                return
             case _:
                 pass
         for c in children(e):
@@ -9266,6 +9773,8 @@ struct IndexUse:
                 case StmtKind.Match(_, cases):
                     for c in cases:
                         self.pat(c.pat)
+                case StmtKind.LetElse(pat, _, _):
+                    self.pat(pat)
                 case _:
                     pass
             for e in stmt_exprs(s):
@@ -9317,6 +9826,21 @@ struct AppUse:
     in_par: int
 
     fn expr(ref self, e: Expr):
+        match e.kind:
+            case ExprKind.Match(scrut, cases):
+                self.expr(scrut)
+                for c in cases:
+                    self.pat(c.pat)
+                    match c.guard:
+                        case Some(g):
+                            self.expr(g)
+                        case None:
+                            pass
+                    for x in c.body.stmts:
+                        self.stmt(x)
+                return
+            case _:
+                pass
         match local_of(e):
             case Some(l):
                 self.seen[l] = self.seen.get(l).unwrap_or(0) + 1
@@ -9348,6 +9872,8 @@ struct AppUse:
             case StmtKind.Match(_, cases):
                 for c in cases:
                     self.pat(c.pat)
+            case StmtKind.LetElse(pat, _, _):
+                self.pat(pat)
             case _:
                 pass
         for e in stmt_exprs(s):
@@ -9520,7 +10046,7 @@ fn pat_locals(p: Pattern, ref out: {int: bool}):
 
 fn has_try(e: Expr) -> bool:
     match e.kind:
-        case ExprKind.Try(_):
+        case ExprKind.Try(_) | ExprKind.Match(_, _):
             return true
         case _:
             pass

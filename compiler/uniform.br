@@ -823,6 +823,24 @@ struct Fa:
                 self.restore(out)
                 self.set_poison(pout)
                 self.arm = arm0
+            case StmtKind.LetElse(pat, init, els):
+                let sv = self.expr(init, ctx)
+                let md = pat_dep(
+                    pat,
+                    sv
+                ).at(init.span, "whether this pattern matches may differ between ranks")
+                let c = ctx.join(md)
+                let before = self.st()
+                let pbefore = self.poison()
+                self.block(els, c)
+                let after_els = self.st()
+                let pels = self.poison()
+                self.restore(before)
+                self.set_poison(join_poison(pbefore, pels))
+                let bind = self.eff(c)
+                self.bind_pattern(pat, sv.spread(bind))
+                if after_els.live:
+                    self.restore(after_els.join(self.st()))
             case StmtKind.While(_, _, _):
                 self.run_loop(s, ctx, none(), atom(none()))
             case StmtKind.For(_, _, _, iter, _, _, _):
@@ -1141,6 +1159,67 @@ struct Fa:
                 self.restore(after_t.join(self.st()))
                 self.arm = arm0
                 return t.join(f).spread(c)
+            case ExprKind.Match(scrut, cases):
+                let sv = self.expr(scrut, ctx)
+                var md = none()
+                for case_ in cases:
+                    md = md.join(pat_dep(case_.pat, sv))
+                md = md.at(scrut.span, "which case runs may differ between ranks")
+                let same = self.same_comm_match(cases)
+                let arm0 = self.arm
+                var c = ctx
+                if same:
+                    self.arm = arm0.join(md)
+                else:
+                    c = ctx.join(md)
+                var cur = self.st()
+                var out = dead()
+                var res = atom(none())
+                var have_res = false
+                let bind = self.eff(ctx)
+                var pcur = self.poison()
+                var pout = pcur
+                for case_ in cases:
+                    self.restore(cur)
+                    self.set_poison(pcur)
+                    self.bind_pattern(case_.pat, sv.spread(bind))
+                    match case_.guard:
+                        case Some(g):
+                            let gd = (
+                                self.expr(g, c)
+                                .flat()
+                                .at(g.span, "this condition may differ between ranks")
+                            )
+                            if same:
+                                self.arm = self.arm.join(gd)
+                            else:
+                                c = c.join(gd)
+                        case None:
+                            pass
+                    cur = self.st()
+                    pcur = self.poison()
+                    let n = len(case_.body.stmts)
+                    var av = atom(none())
+                    var has_val = false
+                    if n > 0:
+                        for i in 0..n - 1:
+                            self.stmt(case_.body.stmts[i], c)
+                        match case_.body.stmts[n - 1].kind:
+                            case StmtKind.ExprStmt(tail):
+                                av = self.expr(tail, c)
+                                has_val = true
+                            case _:
+                                self.stmt(case_.body.stmts[n - 1], c)
+                    if self.live and has_val:
+                        let v = av.spread(c)
+                        res = res.join(v) if have_res else v
+                        have_res = true
+                    out = out.join(self.st())
+                    pout = join_poison(pout, self.poison())
+                self.restore(out)
+                self.set_poison(pout)
+                self.arm = arm0
+                return res
             case ExprKind.Comp(c):
                 return self.comp(c, e.local, None, ctx)
             case ExprKind.ParTuple(elems):
@@ -1169,6 +1248,7 @@ struct Fa:
         # the body runs many times: repeat until nothing changes (it rarely does)
         var start = self.st()
         var f = none()
+        var kdep = none()
         var b = atom(none())
         while true:
             self.restore(start)
@@ -1186,6 +1266,11 @@ struct Fa:
                     pass
             if c.par:
                 self.par += 1
+            match c.key:
+                case Some(ke):
+                    kdep = self.expr(ke, body_ctx).flat()
+                case None:
+                    pass
             if red == Some(Reducer.Any) or red == Some(Reducer.All) or red == Some(Reducer.First):
                 # any/all/first stop early, depending on the values themselves
                 let b0 = self.expr(c.body, body_ctx).flat()
@@ -1206,6 +1291,8 @@ struct Fa:
         self.restore(start)
         if red.is_some():
             return atom(n.join(f).join(b.flat()))
+        if c.key.is_some():
+            return atom(n.join(f).join(kdep).join(b.flat()))
         # a filter changes which element ends up where
         return Val(d=n.join(f), parts=[b.spread(f)])
 
@@ -1245,7 +1332,14 @@ struct Fa:
     # A struct or enum variant built from `args` (by position or by name).
     fn build(ref self, fields: [(str, Ty)], args: [Arg], ctx: Dep) -> Val:
         var parts = [atom(none())] * len(fields)
-        for i, a in enumerate(args):
+        var start = 0
+        if len(args) > 0 and args[0].is_spread:
+            let bv = self.expr(args[0].expr, ctx)
+            for j in 0..len(parts):
+                parts[j] = bv.part(j)
+            start = 1
+        for i in start..len(args):
+            let a = args[i]
             let v = self.expr(a.expr, ctx)
             var k = i
             match a.name:
@@ -1354,6 +1448,11 @@ struct Fa:
                     let pair = Val(d=none(), parts=[atom(none()), vs[0].part(0)])
                     return Val(d=vs[0].d, parts=[pair])
                 return atom(all)
+            case Builtin.Zip:
+                if len(vs) == 2:
+                    let pair = Val(d=none(), parts=[vs[0].part(0), vs[1].part(0)])
+                    return Val(d=vs[0].d.join(vs[1].d), parts=[pair])
+                return atom(all)
             # array methods: the receiver comes first
             case Builtin.Push:
                 if len(vs) == 2:
@@ -1410,7 +1509,9 @@ struct Fa:
                 _
             ) | Builtin.IndexOf | Builtin.Get | Builtin.Remove | Builtin.Keys | Builtin.Values | Builtin.Items:
                 pass
-            case Builtin.Math1(_) | Builtin.Math2(_) | Builtin.Num(_) | Builtin.FromBits:
+            case Builtin.Math1(_) | Builtin.Math2(
+                _
+            ) | Builtin.Num(_) | Builtin.FromBits | Builtin.FromLeBytes | Builtin.FromBeBytes:
                 pass
             case Builtin.ToInt | Builtin.ToFloat | Builtin.IndexFrom:
                 pass
@@ -1824,6 +1925,13 @@ struct Fa:
                             pass
                     arms.push(self.tr_of(c.body))
                 return merge(combine(arms), ref out)
+            case StmtKind.LetElse(_, init, els):
+                let r = self.tr_expr(init, ref out)
+                if r != T_ON:
+                    return r
+                if self.bcomm(els):
+                    return T_FAIL
+                return T_ON
             case StmtKind.While(cond, _, body):
                 if not self.ecomm(cond) and not self.bcomm(body):
                     return T_ON
@@ -1893,10 +2001,30 @@ struct Fa:
                 let tt = self.tr_expr_of(t)
                 let tf = self.tr_expr_of(f)
                 return merge(combine([tt, tf]), ref out)
+            case ExprKind.Match(scrut, cases):
+                let r = self.tr_expr(scrut, ref out)
+                if r != T_ON:
+                    return r
+                var arms: [Tr] = []
+                for c in cases:
+                    match c.guard:
+                        case Some(g):
+                            if self.ecomm(g):
+                                return T_FAIL
+                        case None:
+                            pass
+                    arms.push(self.tr_of(c.body))
+                return merge(combine(arms), ref out)
             case ExprKind.Comp(c):
                 let r = self.tr_expr(c.iter, ref out)
                 if r != T_ON:
                     return r
+                match c.key:
+                    case Some(ke):
+                        if self.ecomm(ke):
+                            return T_FAIL
+                    case None:
+                        pass
                 if self.ecomm(c.body):
                     return T_FAIL
                 match c.filter:
@@ -2181,6 +2309,8 @@ fn arg_keys(args: [Arg]) -> str:
     var out: [str] = []
     for a in args:
         var k = ekey(a.expr)
+        if a.is_spread:
+            k = ".." + k
         if a.by_ref:
             k = "ref " + k
         match a.name:
