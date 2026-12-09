@@ -45,9 +45,10 @@ WebAssembly runs on one thread (`par` runs in order, same results) and as one
 | `bool` | `true`, `false` |
 | `str` | `"hi\n"`, `f"x = {x}, pi = {pi:.3f}"` |
 | arrays `[T]` | `[1, 2, 3]`, `[0.0] * n`, `[i * i for i in 0..n if i % 2 == 0]` |
-| maps `{K: V}` | `{"ann": 31, "bob": 27}`, `var m: {str: int} = {}` |
+| maps `{K: V}` | `{"ann": 31, "bob": 27}`, `{w: len(w) for w in words}`, `var m: {str: int} = {}` |
 | tuples `(A, B)` | `(1, "one")`, `pair.0` |
-| structs | `Point(x=1, y=2)` or `Point(1, 2)` |
+| structs | `Point(x=1, y=2)`, `Point(1, 2)`, `Point(..base, x=9)` |
+| type aliases | `type UserId = u64`, `type Pair[T] = (T, T)` |
 
 * No implicit conversions. Convert explicitly: `float(i)`, `int(x)` (truncates),
   `i32(n)` (checked), `str(v)`, `int("42")` (parses), `float("2.5")`. A literal
@@ -91,6 +92,10 @@ WebAssembly runs on one thread (`par` runs in order, same results) and as one
   `x.rotate_left(n)` / `rotate_right(n)` rotate the bits (`n` modulo the width).
   `x.count_ones()`, `x.leading_zeros()`, `x.trailing_zeros()` give an `int`
   (the width for 0: `u64(0).trailing_zeros() == 64`).
+  Endian bytes (any integer width): `x.to_le_bytes()` and `x.to_be_bytes()`
+  return `[u8]` of length `bits / 8`; `u32.from_le_bytes(bs)` /
+  `u32.from_be_bytes(bs)` (and the same for `i8..i128`, `u8..u128`, `int`) decode
+  back (panicking if `len(bs)` doesn't match unless proven).
 * Float bits: `x.to_bits()` is the IEEE 754 encoding of a `float` as a `u64` (of
   an `f32` as a `u32`); `float.from_bits(u)` and `f32.from_bits(u)` go back.
 * `<`, `<=`, `>`, `>=` work on numbers, strings (byte order), enums without data
@@ -150,11 +155,22 @@ else:
 
 let sign = "neg" if x < 0 else "non-neg"   # conditional expression
 
+if let Some(val) = opt: # pattern-matching branch (`elif let`, `elif`, `else` work too)
+    print(val)
+
+let Some(found) = opt else: # guard-let: `else:` must diverge (`return`/`break`/`continue`/`panic`)
+    return Err("missing")
+
+while let Some(item) = next_item():
+    pass
+
 for i in 0..n:          # 0, 1, ..., n-1        (also: 0..=n, range(a, b, step))
     pass
 for v in xs:            # iterates over a snapshot of xs
     pass
 for i, v in enumerate(xs):  # unpack tuples: (0, xs[0]), (1, xs[1]), ...
+    pass
+for a, b in zip(xs, ys):    # pairs up to min(len(xs), len(ys))
     pass
 for i, (k, v) in enumerate(pairs):  # nested tuples too (also in comprehensions)
     pass
@@ -168,7 +184,7 @@ Comparisons chain: `0 <= i < n`. Logic is `and`, `or`, `not`.
 ## Functions
 
 ```python
-fn area(w: float, h: float) -> float:
+fn area(w: float, h: float = 1.0) -> float:  # default parameter values
     return w * h
 
 fn fill(ref xs: [int], v: int):      # `ref` param: changes the caller's variable
@@ -180,6 +196,9 @@ fn countdown(mut n: int):            # `mut` param: a local copy the function ma
         n -= 1
 
 fn main():
+    let a = area(3.0)                # uses h = 1.0
+    let b = area(h=2.0, w=3.0)       # keyword arguments in any order
+    print(a, b)
     var data = [0] * 10
     fill(ref data, 7)                # the caller says `ref` too
     let d = ref data                 # `d` is another name for `data`
@@ -201,8 +220,8 @@ local types are inferred.
 
 ```python
 struct Particle:
-    pos: float
-    vel: float
+    pos: float = 0.0                 # default field values
+    vel: float = 0.0
 
     fn step(ref self, dt: float):    # method that modifies its receiver
         self.pos += self.vel * dt
@@ -213,9 +232,10 @@ struct Particle:
     fn at_rest(pos: float) -> Particle:   # no `self`: call as Particle.at_rest(1.0)
         return Particle(pos=pos, vel=0.0)
 
-var p = Particle(pos=0.0, vel=2.0)
+var p = Particle(vel=2.0)            # pos defaults to 0.0
+let q = Particle(..p, pos=1.0)       # functional update: copies other fields from `p`
 p.step(0.1)
-print(p, p.energy())                 # Particle(pos=0.2, vel=2.0) 2.0
+print(p, q, p.energy())              # Particle(pos=0.2, vel=2.0) ... 2.0
 ```
 
 An `invariant` in a struct is a fact about `self` that every value of the type
@@ -290,8 +310,10 @@ Alternatives may bind names when each binds the same ones with the same types:
 `case Shape.Circle(n) | Shape.Square(n):` (E0321 otherwise). With a guard,
 each alternative is tried in turn: `case (x, _) | (_, x) if x > 5:` matches `(1, 9)`.
 Every `match` must handle every value (error E0320 shows one it misses);
-end with `case _:` when listing values isn't possible. Variant data is read with
-`match`, never with `.field`.
+end with `case _:` when listing values isn't possible. `match` can also be used
+as an expression (`let x = match v: case A: 1 ...`), with single-line or block
+arms (diverging arms like `return`/`break`/`panic` match any type). Variant data
+is read with `match`, `if let`, or `let ... else`, never with `.field`.
 
 Cost: an enum whose variants hold at most 64 bytes and that can't contain itself
 (`Shape`, `Option[int]`, `Result[int, str]`) is stored in place, like a struct: making
@@ -349,7 +371,10 @@ exits with code `n`.
 
 `Option[T]` (`Some(value)`, `None`) and `Result[T, E]` (`Ok(value)`, `Err(error)`)
 are always available. Methods: `is_some()`, `is_none()`, `is_ok()`, `is_err()`,
-`unwrap()` (panics on `None`, and on `Err` with the error), `unwrap_or(default)`, `ok()` (Result to Option).
+`unwrap()` (panics on `None`, and on `Err` with the error), `unwrap_or(default)`,
+`ok_or(err)` (Option to Result), `ok()`, `err()`, and `unwrap_err()` (Result).
+Type aliases (`type Name = Type`, `type Pair[T] = (T, T)`) give short names to
+existing types and work across module imports.
 Each use of a generic function or type with new type arguments makes a
 specialized copy, so generic code is as fast as hand-written code. A generic
 function's body is checked for each set of type arguments it's used with:
@@ -509,7 +534,7 @@ from zero: `round(2.5) == 3.0`, `round(-2.5) == -3.0`), `clock()` (seconds),
 `args()` (the command-line arguments as `[str]`, without the program's name:
 `brine run app.br -- a b` gives `["a", "b"]`), `exit(code)` (a code outside
 32 bits is a panic; only 0 to 255 mean the same everywhere), `panic(msg)`,
-`eprint(...)` (print to stderr), `ord(c)`, `chr(n)`, `enumerate(xs)`, `flush()`.
+`eprint(...)` (print to stderr), `ord(c)`, `chr(n)`, `enumerate(xs)`, `zip(xs, ys)`, `flush()`.
 On floats, `min` and `max` ignore a NaN (the other argument wins; both NaN gives
 NaN) and order `-0.0` below `0.0`, the same on every target.
 
@@ -605,6 +630,7 @@ of options (or of an array of them), or `None`; it stops at that element.
 
 ```python
 let ys = par [f(x) for x in xs]              # parallel map
+let evens = par [i * 2 for i in 0..n if i % 2 == 0]  # parallel filter-map (deterministic order)
 let total = par sum(x * x for x in xs)        # parallel reduction
 let at = par first(Some(i) if ok(i) else None for i in 0..n)  # parallel search
 var out = [0.0] * n
