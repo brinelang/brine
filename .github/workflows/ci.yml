@@ -1,5 +1,6 @@
-# Builds brine from the last release, checks formatting, runs the tests and
-# packages a release archive on every platform we ship. Release builds come
+# Builds brine from the last release, checks formatting, packages a release
+# archive on every platform we ship, and runs the full integration suite
+# against that exact packaged binary in parallel shards. Release builds come
 # from this same workflow (release.yml calls it), so what is tested is what
 # ships.
 name: CI
@@ -21,9 +22,9 @@ concurrency:
 
 jobs:
   build:
-    name: ${{ matrix.target }}
+    name: build ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -33,62 +34,24 @@ jobs:
           - { target: linux-arm64, runner: ubuntu-22.04-arm }
           - { target: macos-arm64, runner: macos-15 }
           - { target: macos-x64, runner: macos-15-intel }
-          - { target: windows-x64, runner: windows-2025, shell: "msys2 {0}" }
+          - { target: windows-x64, runner: windows-2025 }
     defaults:
       run:
-        shell: ${{ matrix.shell || 'bash' }}
+        shell: bash
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install MinGW (Windows)
-        if: runner.os == 'Windows'
-        uses: msys2/setup-msys2@v2
+      - name: Cache stage-0 compiler
+        uses: actions/cache@v5
         with:
-          msystem: UCRT64
-          update: false
-          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gdb zip unzip git
-
-      - name: Install gdb (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -y -q gdb
-
-      # for `--target wasm`: the WebAssembly C toolchain, and Node.js to run
-      # the programs (the MSYS2 shell doesn't see the runner's PATH, so the
-      # tests are told where node is)
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-
-      - name: Install wasi-sdk
-        shell: bash
-        run: |
-          case "$RUNNER_OS-$RUNNER_ARCH" in
-            Linux-X64) host=x86_64-linux ;;
-            Linux-ARM64) host=arm64-linux ;;
-            macOS-X64) host=x86_64-macos ;;
-            macOS-ARM64) host=arm64-macos ;;
-            Windows-X64) host=x86_64-windows ;;
-          esac
-          cd "$RUNNER_TEMP"
-          curl -fsSL "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-$host.tar.gz" | tar -xz
-          sdk="$PWD/wasi-sdk-34.0-$host"
-          node_dir=$(dirname "$(command -v node)")
-          if [ "$RUNNER_OS" = Windows ]; then sdk=$(cygpath -m "$sdk"); node_dir=$(cygpath -m "$node_dir"); fi
-          echo "WASI_SDK_PATH=$sdk" >> "$GITHUB_ENV"
-          echo "NODE_DIR=$node_dir" >> "$GITHUB_ENV"
-          echo "BRINE_TEST_WASM=1" >> "$GITHUB_ENV"
+          path: target/boot/brine-[0-9]*
+          key: boot-${{ matrix.target }}-${{ hashFiles('bootstrap/VERSION', 'bootstrap/SHA256SUMS') }}
 
       - name: Build from the last release
         run: sh scripts/dist.sh bootstrap
 
       - name: Check formatting
         run: ./brine fmt --check compiler examples tests/integration.br tests/update_syntax.br
-
-      - name: Test
-        run: |
-          if [ "$RUNNER_OS" = Windows ]; then export PATH="$PATH:$(cygpath -u "$NODE_DIR")"; fi
-          # the self-build test runs seven builds in a row; slow macOS Intel runners need over 300 s
-          ./brine test --timeout 900 tests/integration.br
 
       - name: Package
         run: sh scripts/dist.sh package
@@ -101,3 +64,117 @@ jobs:
             target/dist/brine-${{ matrix.target }}.zip
           if-no-files-found: error
           retention-days: 14
+
+  test:
+    name: test ${{ matrix.target }} (${{ matrix.shard }})
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x64, runner: ubuntu-22.04, shard: "1/4" }
+          - { target: linux-x64, runner: ubuntu-22.04, shard: "2/4" }
+          - { target: linux-x64, runner: ubuntu-22.04, shard: "3/4" }
+          - { target: linux-x64, runner: ubuntu-22.04, shard: "4/4" }
+          - { target: linux-arm64, runner: ubuntu-22.04-arm, shard: "1/3" }
+          - { target: linux-arm64, runner: ubuntu-22.04-arm, shard: "2/3" }
+          - { target: linux-arm64, runner: ubuntu-22.04-arm, shard: "3/3" }
+          - { target: macos-arm64, runner: macos-15, shard: "1/2" }
+          - { target: macos-arm64, runner: macos-15, shard: "2/2" }
+          - { target: macos-x64, runner: macos-15-intel, shard: "1/3" }
+          - { target: macos-x64, runner: macos-15-intel, shard: "2/3" }
+          - { target: macos-x64, runner: macos-15-intel, shard: "3/3" }
+          - { target: windows-x64, runner: windows-2025, shell: "msys2 {0}", shard: "1/4" }
+          - { target: windows-x64, runner: windows-2025, shell: "msys2 {0}", shard: "2/4" }
+          - { target: windows-x64, runner: windows-2025, shell: "msys2 {0}", shard: "3/4" }
+          - { target: windows-x64, runner: windows-2025, shell: "msys2 {0}", shard: "4/4" }
+    defaults:
+      run:
+        shell: ${{ matrix.shell || 'bash' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download built brine
+        uses: actions/download-artifact@v8
+        with:
+          name: brine-${{ matrix.target }}
+          path: target/dist
+
+      - name: Unpack brine
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            powershell.exe -NoProfile -Command "Expand-Archive -Force 'target/dist/brine-${{ matrix.target }}.zip' 'target/dist'"
+            cp "target/dist/brine-${{ matrix.target }}/brine.exe" ./brine.exe
+          else
+            tar -xzf "target/dist/brine-${{ matrix.target }}.tar.gz" -C target/dist
+            cp "target/dist/brine-${{ matrix.target }}/brine" ./brine
+            chmod +x ./brine
+          fi
+          rm -rf target/dist
+          ./brine --version
+
+      - name: Install MinGW (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gdb
+
+      - name: Install gdb (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gdb
+
+      # for `--target wasm`: the WebAssembly C toolchain, and Node.js to run
+      # the programs (the MSYS2 shell doesn't see the runner's PATH, so the
+      # tests are told where node and git are)
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Cache wasi-sdk
+        id: wasi-cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/wasi-sdk-34.0
+          key: wasi-sdk-34.0-${{ matrix.target }}
+
+      - name: Install wasi-sdk
+        shell: bash
+        run: |
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64) host=x86_64-linux ;;
+            Linux-ARM64) host=arm64-linux ;;
+            macOS-X64) host=x86_64-macos ;;
+            macOS-ARM64) host=arm64-macos ;;
+            Windows-X64) host=x86_64-windows ;;
+          esac
+          base="$RUNNER_TEMP/wasi-sdk-34.0"
+          sdk="$base/wasi-sdk-34.0-$host"
+          if [ ! -d "$sdk/bin" ]; then
+            mkdir -p "$base"
+            curl -fsSL "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-$host.tar.gz" | tar -xz -C "$base"
+          fi
+          node_dir=$(dirname "$(command -v node)")
+          if [ "$RUNNER_OS" = Windows ] && [ -x "/c/Program Files/Git/cmd/git.exe" ]; then
+            git_dir="/c/Program Files/Git/cmd"
+          else
+            git_dir=$(dirname "$(command -v git)")
+          fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            sdk=$(cygpath -m "$sdk")
+            node_dir=$(cygpath -m "$node_dir")
+            git_dir=$(cygpath -m "$git_dir")
+          fi
+          echo "WASI_SDK_PATH=$sdk" >> "$GITHUB_ENV"
+          echo "NODE_DIR=$node_dir" >> "$GITHUB_ENV"
+          echo "GIT_DIR=$git_dir" >> "$GITHUB_ENV"
+          echo "BRINE_TEST_WASM=1" >> "$GITHUB_ENV"
+
+      - name: Test
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then export PATH="$PATH:$(cygpath -u "$NODE_DIR"):$(cygpath -u "$GIT_DIR")"; fi
+          ./brine test --timeout 900 --shard "${{ matrix.shard }}" tests/integration.br
