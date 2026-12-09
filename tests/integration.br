@@ -22,18 +22,22 @@ fn brine_exe() -> str:
         case None:
             return "brine"
 
-fn exec(cmd: [str], env: {str: str}) -> Out:
+fn spawn_cmd(cmd: [str], env: {str: str}) -> int:
     var e = env
     e["NO_COLOR"] = "1"
-    var h = 0
     match os.spawn(cmd, e, true, false):
         case Ok(p):
-            h = p
+            return p
         case Err(msg):
             panic(f"cannot run {cmd[0]}: {msg}")
+
+fn wait_cmd(h: int) -> Out:
     let code = os.wait(h)
     let (o, er) = os.output(h)
     return Out(code=code, out=o.replace("\r\n", "\n"), err=er.replace("\r\n", "\n"))
+
+fn exec(cmd: [str], env: {str: str}) -> Out:
+    return wait_cmd(spawn_cmd(cmd, env))
 
 fn brine_env(args: [str], env: {str: str}) -> Out:
     var cmd = [brine_exe()]
@@ -371,46 +375,33 @@ fn features() -> [str]:
         "tests/programs/len_copies.br"
     ]
 
-test "language features":
-    for f in features():
-        run_ok(f, expected(f), [])
+fn features_part(part: int, parts: int) -> [str]:
+    return [f for i, f in enumerate(features()) if i % parts == part]
 
-# Dev builds are native where there is a native backend: the C backend gets
-# the same programs.
-test "language features through C":
-    for f in features():
-        run_with(f, expected(f), [], {"BRINE_BACKEND": "c"})
-    run_with(
-        "examples/parallel.br",
-        "average steps: 131.43, longest: 524\n[0.0, 1.0, 1.4142135623730951, 1.7320508075688772, 2.0, 2.23606797749979, 2.449489742783178, 2.6457513110645907]\n111 118\n",
-        [],
-        {"BRINE_BACKEND": "c"}
+# Build `file` once through the C backend in release mode (with IR verification),
+# then run the resulting binary at every CPU level it carries.
+fn run_release_c_levels(d: str, idx: int, file: str, want: str):
+    let bin = exe(f"{d}/p{idx}")
+    let b = brine_env(
+        ["build", file, "-q", "--release", "-o", bin],
+        {"BRINE_BACKEND": "c", "BRINE_VERIFY_IR": "1"}
     )
-
-# Release builds go through C with more optimizations, and on x86-64 carry
-# the program for three CPU levels: each must print the same.
-# (native on x86-64 Windows and Linux: the SSA optimizations, ssa.br)
-# BRINE_VERIFY_IR checks the IR before (and after) those (irverify.br).
-test "language features in release builds":
-    for f in features():
-        run_with(f, expected(f), ["--release"], {"BRINE_VERIFY_IR": "1"})
-    # without the SSA optimizer too (then only the lowering's IR is checked)
-    let f = "tests/programs/first.br"
-    run_with(f, expected(f), ["--release"], {"BRINE_VERIFY_IR": "1", "BRINE_SSA": "0"})
-
-# and at each CPU level the C build has
-test "language features in release builds through C":
-    for f in features():
-        run_with(f, expected(f), ["--release"], {"BRINE_BACKEND": "c", "BRINE_VERIFY_IR": "1"})
-        if os.arch() == "x86_64":
-            for level in ["base", "v3"]:
-                run_with(f, expected(f), ["--release"], {"BRINE_BACKEND": "c", "BRINE_CPU": level})
-
-# Debug builds compile without optimizations (each value in its stack slot,
-# for the debugger), so they get the programs too.
-test "language features in debug builds":
-    for f in features():
-        run_ok(f, expected(f), ["--debug"])
+    assert b.code == 0, f"{file} build failed:\n{b.all()}"
+    var levels = [""]
+    if os.arch() == "x86_64":
+        levels.extend(["base", "v3"])
+    for level in levels:
+        var e = {"BRINE_LEAKCHECK": "1"}
+        if level != "":
+            e["BRINE_CPU"] = level
+        let o = exec([bin], e)
+        let tag = f" ({level})" if level != "" else ""
+        assert o.code == 0, f"{file}{tag} failed:\n{o.all()}"
+        assert o.out == want, f"unexpected output from {file}{tag}:\n{o.out}\nwanted:\n{want}"
+        assert "brine: 0 live objects at exit" in o.err, f"{file}{tag} leaked memory:\n{o.err}"
+    match os.remove_file(bin):
+        case _:
+            pass
 
 fn gdb_ok(args: [str]) -> bool:
     var cmd = ["gdb", "-nx", "-batch"]
@@ -1107,15 +1098,13 @@ fn wasm_ready() -> bool:
     assert o.code == 0, o.all()
     return true
 
-# The same programs, compiled to WebAssembly and run by Node.js's WASI. Not
-# strings.br and os.br: they use files and processes outside the sandbox.
-test "WebAssembly programs give the same results":
+# WebAssembly-specific behaviors (examples, deep recursion, directory listing,
+# panics, test runner, and multi-rank rejection). The sharded `features()`
+# WebAssembly runs sit at the end of this file so they start first.
+test "WebAssembly programs give the same results: runtime and tooling":
     if not wasm_ready():
         return
     let wasm = ["--target", "wasm"]
-    for f in features():
-        if f != "tests/programs/strings.br" and f != "tests/programs/os.br":
-            run_ok(f, expected(f), wasm)
     run_ok(
         "examples/parallel.br",
         "average steps: 131.43, longest: 524\n[0.0, 1.0, 1.4142135623730951, 1.7320508075688772, 2.0, 2.23606797749979, 2.449489742783178, 2.6457513110645907]\n111 118\n",
@@ -4084,19 +4073,35 @@ test "lexer and parser output":
         n += 1
     assert n > 20
 
-test "the compiler's own unit tests":
-    for f in [
-        "compiler/dev_solver.br",
-        "compiler/dev_checks.br",
-        "compiler/dev_diag.br",
-        "compiler/dev_link.br",
-        "compiler/dev_driver.br",
-        "compiler/dev_a64.br",
-        "tests/diagnostics.br",
-        "tests/docs.br"
-    ]:
-        let o = brine(["test", f])
-        assert o.code == 0, o.all()
+fn run_unit_test(f: str):
+    let o = brine(["test", f])
+    assert o.code == 0, o.all()
+
+test "the compiler's own unit tests: dev_solver":
+    run_unit_test("compiler/dev_solver.br")
+
+test "the compiler's own unit tests: dev_checks":
+    run_unit_test("compiler/dev_checks.br")
+
+test "the compiler's own unit tests: dev_diag":
+    run_unit_test("compiler/dev_diag.br")
+
+test "the compiler's own unit tests: dev_link":
+    run_unit_test("compiler/dev_link.br")
+
+test "the compiler's own unit tests: dev_driver":
+    run_unit_test("compiler/dev_driver.br")
+
+test "the compiler's own unit tests: dev_a64":
+    run_unit_test("compiler/dev_a64.br")
+
+test "the compiler's own unit tests: diagnostics":
+    run_unit_test("tests/diagnostics.br")
+
+test "the compiler's own unit tests: docs":
+    run_unit_test("tests/docs.br")
+
+test "the compiler's own unit tests: dev_native":
     # the native backend's checks are a program: it compiles IR by hand,
     # links it and compares what it prints (on the hosts it targets)
     if os.arch() == "x86_64" and os.name() != "macos":
@@ -4104,33 +4109,6 @@ test "the compiler's own unit tests":
             let o = brine(["run", "compiler/dev_native.br"] + extra)
             assert o.code == 0, o.all()
             assert "0 wrong" in o.out, o.all()
-
-# The compiler builds itself, and that build generates the same C again (a fixed point).
-test "the compiler builds itself":
-    let d = scratch("self")
-    let s1 = exe(d + "/stage1")
-    let s2 = exe(d + "/stage2")
-    let o = brine(["build", "compiler/main.br", "-q", "-o", s1])
-    assert o.code == 0, o.all()
-    # (checking the IR the lowering makes of the whole compiler on the way)
-    let o2 = exec([s1, "build", "compiler/main.br", "-q", "-o", s2], {"BRINE_VERIFY_IR": "1"})
-    assert o2.code == 0, o2.all()
-    let o3 = exec([s1, "emit-c", "compiler/main.br", "-o", d + "/stage1.c"], {})
-    assert o3.code == 0, o3.all()
-    let o4 = exec([s2, "emit-c", "compiler/main.br", "-o", d + "/stage2.c"], {})
-    assert o4.code == 0, o4.all()
-    assert (
-        text(d + "/stage1.c") == text(d + "/stage2.c")
-    ), "the self-built compiler generates different C"
-    # a compiler built by the other backend (C, where dev builds are native) agrees
-    let s3 = exe(d + "/stage3")
-    let o5 = brine_env(["build", "compiler/main.br", "-q", "-o", s3], {"BRINE_BACKEND": "c"})
-    assert o5.code == 0, o5.all()
-    let o6 = exec([s3, "emit-c", "compiler/main.br", "-o", d + "/stage3.c"], {})
-    assert o6.code == 0, o6.all()
-    assert (
-        text(d + "/stage1.c") == text(d + "/stage3.c")
-    ), "the compilers built by the two backends disagree"
 
 test "type aliases, defaults, named args and struct update":
     let d = scratch("ergo_b1")
@@ -4344,3 +4322,176 @@ test "generic enum alongside None does not crash verifier":
     )
     let o = brine(["check", f])
     assert o.code == 0, o.all()
+
+test "brine test --shard partitions tests cleanly":
+    let d = scratch("shard")
+    let f = d + "/t.br"
+    write(
+        f,
+        "test \"a\":\n    assert 1 == 1\ntest \"b\":\n    assert 2 == 2\ntest \"c\":\n    assert 3 == 3\ntest \"d\":\n    assert 4 == 4\ntest \"e\":\n    assert 5 == 5\n"
+    )
+    let s1 = brine(["test", f, "--shard", "1/3"])
+    assert s1.code == 0 and "2 passed; 0 failed" in s1.out, s1.all()
+    assert "test a" in s1.out and "test d" in s1.out and "test b" not in s1.out, s1.all()
+    let s2 = brine(["test", f, "--shard", "2/3"])
+    assert s2.code == 0 and "2 passed; 0 failed" in s2.out, s2.all()
+    assert "test b" in s2.out and "test e" in s2.out, s2.all()
+    let s3 = brine(["test", f, "--shard", "3/3"])
+    assert s3.code == 0 and "1 passed; 0 failed" in s3.out, s3.all()
+    assert "test c" in s3.out, s3.all()
+    let bad = brine(["test", f, "--shard", "4/3"])
+    assert bad.code != 0 and "--shard" in bad.err, bad.all()
+
+# ------------------------------------------------------------ sharded heavy suites
+# Placed last so `brine test` (which pops from the end of the test list) starts
+# the slowest suites first across every available CPU core.
+
+fn run_features_dev(part: int):
+    for f in features_part(part, 4):
+        run_ok(f, expected(f), [])
+
+fn run_features_debug(part: int):
+    for f in features_part(part, 4):
+        run_ok(f, expected(f), ["--debug"])
+
+fn run_features_c(part: int):
+    for f in features_part(part, 4):
+        run_with(f, expected(f), [], {"BRINE_BACKEND": "c"})
+    if part == 0:
+        run_with(
+            "examples/parallel.br",
+            "average steps: 131.43, longest: 524\n[0.0, 1.0, 1.4142135623730951, 1.7320508075688772, 2.0, 2.23606797749979, 2.449489742783178, 2.6457513110645907]\n111 118\n",
+            [],
+            {"BRINE_BACKEND": "c"}
+        )
+
+fn run_features_release(part: int):
+    for f in features_part(part, 4):
+        run_with(f, expected(f), ["--release"], {"BRINE_VERIFY_IR": "1"})
+    if part == 0:
+        # without the SSA optimizer too (then only the lowering's IR is checked)
+        let f = "tests/programs/first.br"
+        run_with(f, expected(f), ["--release"], {"BRINE_VERIFY_IR": "1", "BRINE_SSA": "0"})
+
+fn run_features_release_c(part: int):
+    let d = scratch(f"relc{part}")
+    for i, f in enumerate(features_part(part, 4)):
+        run_release_c_levels(d, i, f, expected(f))
+
+fn run_features_wasm(part: int):
+    if not wasm_ready():
+        return
+    let wasm = ["--target", "wasm"]
+    for f in features_part(part, 4):
+        if f != "tests/programs/strings.br" and f != "tests/programs/os.br":
+            run_ok(f, expected(f), wasm)
+
+test "language features in debug builds (1/4)":
+    run_features_debug(0)
+
+test "language features in debug builds (2/4)":
+    run_features_debug(1)
+
+test "language features in debug builds (3/4)":
+    run_features_debug(2)
+
+test "language features in debug builds (4/4)":
+    run_features_debug(3)
+
+test "language features (1/4)":
+    run_features_dev(0)
+
+test "language features (2/4)":
+    run_features_dev(1)
+
+test "language features (3/4)":
+    run_features_dev(2)
+
+test "language features (4/4)":
+    run_features_dev(3)
+
+# Dev builds are native where there is a native backend: the C backend gets
+# the same programs.
+test "language features through C (1/4)":
+    run_features_c(0)
+
+test "language features through C (2/4)":
+    run_features_c(1)
+
+test "language features through C (3/4)":
+    run_features_c(2)
+
+test "language features through C (4/4)":
+    run_features_c(3)
+
+# Release builds run the SSA optimizer (native) with IR verification.
+test "language features in release builds (1/4)":
+    run_features_release(0)
+
+test "language features in release builds (2/4)":
+    run_features_release(1)
+
+test "language features in release builds (3/4)":
+    run_features_release(2)
+
+test "language features in release builds (4/4)":
+    run_features_release(3)
+
+# Release C builds, at every x86-64 CPU level they carry.
+test "language features in release builds through C (1/4)":
+    run_features_release_c(0)
+
+test "language features in release builds through C (2/4)":
+    run_features_release_c(1)
+
+test "language features in release builds through C (3/4)":
+    run_features_release_c(2)
+
+test "language features in release builds through C (4/4)":
+    run_features_release_c(3)
+
+# The same programs, compiled to WebAssembly and run by Node.js's WASI.
+test "WebAssembly programs give the same results (1/4)":
+    run_features_wasm(0)
+
+test "WebAssembly programs give the same results (2/4)":
+    run_features_wasm(1)
+
+test "WebAssembly programs give the same results (3/4)":
+    run_features_wasm(2)
+
+test "WebAssembly programs give the same results (4/4)":
+    run_features_wasm(3)
+
+# The compiler builds itself, and that build generates the same C again (a fixed point).
+test "the compiler builds itself":
+    let d = scratch("self")
+    let s1 = exe(d + "/stage1")
+    let s2 = exe(d + "/stage2")
+    let s3 = exe(d + "/stage3")
+    # stage1 (default backend) and stage3 (C backend) are independent: build them together
+    let h1 = spawn_cmd([brine_exe(), "build", "compiler/main.br", "-q", "-o", s1], {})
+    let h5 = spawn_cmd(
+        [brine_exe(), "build", "compiler/main.br", "-q", "-o", s3],
+        {"BRINE_BACKEND": "c"}
+    )
+    let o = wait_cmd(h1)
+    assert o.code == 0, o.all()
+    # (checking the IR the lowering makes of the whole compiler on the way)
+    let h2 = spawn_cmd([s1, "build", "compiler/main.br", "-q", "-o", s2], {"BRINE_VERIFY_IR": "1"})
+    let h3 = spawn_cmd([s1, "emit-c", "compiler/main.br", "-o", d + "/stage1.c"], {})
+    let o5 = wait_cmd(h5)
+    assert o5.code == 0, o5.all()
+    let h6 = spawn_cmd([s3, "emit-c", "compiler/main.br", "-o", d + "/stage3.c"], {})
+    let o2 = wait_cmd(h2)
+    assert o2.code == 0, o2.all()
+    let h4 = spawn_cmd([s2, "emit-c", "compiler/main.br", "-o", d + "/stage2.c"], {})
+    let o3 = wait_cmd(h3)
+    assert o3.code == 0, o3.all()
+    let o4 = wait_cmd(h4)
+    assert o4.code == 0, o4.all()
+    let o6 = wait_cmd(h6)
+    assert o6.code == 0, o6.all()
+    let c1 = text(d + "/stage1.c")
+    assert c1 == text(d + "/stage2.c"), "the self-built compiler generates different C"
+    assert c1 == text(d + "/stage3.c"), "the compilers built by the two backends disagree"

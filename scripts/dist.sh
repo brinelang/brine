@@ -60,6 +60,7 @@ stage0() {
         else
             tar -xzf "$d/$name.tar.gz" -C "$d"
         fi
+        rm -f "$d/$name.$ext"
     fi
     echo "$d/$name/brine$exe"
 }
@@ -69,9 +70,10 @@ bootstrap() {
     "$b0" --version
     if [ -n "${CC:-}" ]; then export BRINE_CC="$CC"; fi
     # stage 1 carries stage 0's runtime and code generation; it rebuilds itself
-    # so that the compiler under test has this checkout's
-    "$b0" build compiler/main.br -o "target/boot/brine1$exe"
-    "target/boot/brine1$exe" build compiler/main.br -o "brine$exe"
+    # with --release so the compiler under test is fast and matches what ships
+    "$b0" build --release compiler/main.br -o "target/boot/brine1$exe"
+    "target/boot/brine1$exe" build --release compiler/main.br -o "target/boot/brine-release$exe"
+    cp "target/boot/brine-release$exe" "brine$exe"
     "./brine$exe" --version
 }
 
@@ -80,8 +82,11 @@ package() {
     out="target/dist/$name"
     rm -rf target/dist
     mkdir -p "$out"
-    # (built outside $out: a build leaves its cache stamp next to the executable)
-    "./brine$exe" build --release compiler/main.br -o "target/boot/brine-release$exe"
+    # reuse bootstrap's release build when ./brine is still that exact binary;
+    # otherwise build a fresh release binary outside $out (no cache stamp in $out)
+    if [ ! -x "target/boot/brine-release$exe" ] || ! cmp -s "./brine$exe" "target/boot/brine-release$exe"; then
+        "./brine$exe" build --release compiler/main.br -o "target/boot/brine-release$exe"
+    fi
     cp "target/boot/brine-release$exe" "$out/brine$exe"
     cp LICENSE README.md "$out/"
 
