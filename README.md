@@ -2,43 +2,56 @@
 
 <img alt="brine" src="docs/assets/banner.png" width="100%">
 
-**A compiled systems language with Python-like syntax, compile-time proofs, and
-parallelism built into the language: every core, the GPU, and many machines.**
+**Write the rules once. Let humans or AI write the code. Ship a verified, bit-exact,
+parallel native core — standalone or directly into Python, C, Rust, and WebAssembly.**
 
 [![CI](https://github.com/brinelang/brine/actions/workflows/ci.yml/badge.svg)](https://github.com/brinelang/brine/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/brinelang/brine?include_prereleases&sort=semver)](https://github.com/brinelang/brine/releases)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)
 
-[Website](https://brinelang.org) · [Docs](https://docs.brinelang.org) · [Install](#installation) · [Tour](#a-quick-tour) · [Language reference](docs/QUICKREF.md) · [Design](docs/DESIGN.md) · [Examples](examples/)
+[Website](https://brinelang.org) · [Docs](https://docs.brinelang.org) · [Install](#installation) · [Drop into Python & C](#drop-into-python-c-or-rust-brine-build---lib) · [Tour](#a-quick-tour) · [Language reference](docs/QUICKREF.md) · [Design](docs/DESIGN.md) · [Examples](examples/)
 
 </div>
 
 ---
 
-brine is for programs that need to be fast, parallel and correct at the same
-time. You write code that reads like Python. The compiler turns it into native
-code, proves what it can about it (array bounds, overflow, your own contracts),
-and spreads it across every core you have, or onto a GPU, with results that are
-the same bits on any machine.
+AI coding agents can write thousands of lines of code in minutes — and subtly
+game tests, weaken assertions, introduce edge-case panics, infinite loops, data
+races, or unintended side effects.
 
-Parallelism is syntax, not a library. `par for`, `par [...]`, `par sum(...)` and
-`par(a, b)` can't race: a data race is a compile error. Reductions are
-deterministic, so a float sum gives the same answer on a laptop and on a
-128-core server. Big constructs move to an NVIDIA or Apple GPU on their own when
-that is faster, with no annotations and no change in results. And every program
-can run as many cooperating processes (`brine run --ranks 4`), with deadlocks
-ruled out at compile time.
+**brine** is a verified, natively parallel language for provably safe logic and
+compute cores, built for the age of AI-written code. You write code that reads
+like Python and state what must always be true in a locked `RULES.br` file. The
+compiler **mathematically proves** your rules (including `forall`/`exists` over
+arrays, `old(x)` state transitions, panic-freedom, effect isolation, and total
+termination), then compiles to native code that runs across every CPU core, an
+NVIDIA or Apple GPU, or a cluster — with **bit-exact results everywhere**.
+
+You don't have to rewrite your stack to adopt it. With `export fn` and
+`brine build --lib`, a verified brine module compiles in one command into a
+self-contained shared library, a C11 header, and a zero-dependency typed Python 3
+module — complete with zero-copy array views and runtime boundary checks for
+untrusted callers.
 
 ```python
-fn index_of(xs: [int], target: int) -> int:
-    ensures -1 <= result < len(xs)  # proven by the compiler
+fn is_sorted(xs: [int]) -> bool:
+    return forall i in 0..len(xs): forall j in i..len(xs): xs[i] <= xs[j]
+
+export fn binary_search(xs: [int], target: int) -> int:
+    requires is_sorted(xs)
+    ensures -1 <= result < len(xs)
+    ensures result >= 0 or forall k in 0..len(xs): xs[k] != target
+    ensures result < 0 or xs[result] == target
     var lo = 0
     var hi = len(xs)
     while lo < hi:
         invariant 0 <= lo <= hi <= len(xs)
+        invariant forall k in 0..lo: xs[k] < target
+        invariant forall k in hi..len(xs): xs[k] > target
+        decreases hi - lo                      # proven to terminate
         let mid = lo + (hi - lo) / 2
-        if xs[mid] == target:  # bounds check proven: removed
+        if xs[mid] == target:                  # bounds check proven away
             return mid
         if xs[mid] < target:
             lo = mid + 1
@@ -46,23 +59,65 @@ fn index_of(xs: [int], target: int) -> int:
             hi = mid
     return -1
 
-fn main():
-    let squares = par [i * i for i in 0..1_000_000]  # runs on all cores
-    let total = par sum(float(x) for x in squares)  # same bits on any machine
-    print(index_of(squares, 144), total)
+export fn safe_roots(xs: [float]) -> [float]:
+    requires forall x in xs: x.is_finite() and x >= 0.0
+    ensures len(result) == len(xs)
+    ensures forall y in result: y.is_finite() and y >= 0.0
+    return par [sqrt(x) for x in xs]           # all cores / GPU, NaN-free & race-free
 ```
 
-## Highlights
+```sh
+brine build --lib --release core.br -o build/core
+# Proven 7 rules from RULES.br; the 9 functions they cover can't stop the program
+# Output build/core.dll  |  Header build/core.h  |  Python build/core.py
+```
+
+```python
+import array, core
+roots = core.safe_roots(array.array("d", [0.0, 4.0, 9.0]))  # -> BrineArray([0.0, 2.0, 3.0]), zero-copy!
+mv = memoryview(roots)                                      # PEP 688 / __array_interface__
+core.binary_search([2, 5, 11, 23], 11)                      # -> 2 (proven exact & terminating)
+core.binary_search([9, 1, 5], 1)                            # -> ValueError: precondition failed: is_sorted(xs)
+```
+
+## Why brine
 
 <table>
-<tr><td>⚡ <b>Natively parallel</b></td><td><code>par</code> loops, maps, reductions and fork-join, data-race free by construction. Deterministic reductions. Automatic GPU offload (CUDA, Metal). MPI-style multi-process with the <code>world</code> module.</td></tr>
-<tr><td>🔒 <b>Rules can't be broken</b></td><td><code>requires</code>, <code>ensures</code>, <code>invariant</code> and <code>prove</code> are checked at compile time. Overflow, bad indexes and division by zero always stop the program with a clear message, unless the compiler proved they can't happen; then the check is removed. There is no <code>unsafe</code> and no flag to turn checks off.</td></tr>
-<tr><td>📜 <b>Rules the agent can't break</b></td><td><code>RULES.br</code> says what the program must do, in rules its owner writes and approves. Every build proves every rule, or nothing is built, and the code a rule covers can't crash. An approved rule that changes stops the build until its owner agrees.</td></tr>
-<tr><td>🚀 <b>Fast</b></td><td>Native code, no garbage collector, no VM. Values are copy-on-write and memory is freed deterministically. Dev builds on Linux and Windows go straight to machine code; <code>--release</code> builds go through an optimizing C compiler.</td></tr>
-<tr><td>🐍 <b>Easy to read</b></td><td>Python-like syntax, static types with local inference, structs, enums with <code>match</code>, generics, <code>Option</code>/<code>Result</code> with <code>?</code>. One obvious way to write things.</td></tr>
-<tr><td>🤖 <b>Made for humans and agents</b></td><td>One CLI. Every error has a code, a precise span, the reason and a fix. <code>--json</code> output for tools, <code>brine explain &lt;code&gt;</code>, and <code>brine guide</code> prints the whole language on one page.</td></tr>
-<tr><td>🛠️ <b>Self-hosted</b></td><td>The compiler is written in brine and builds itself. All it needs is a C compiler.</td></tr>
+<tr><td>📜 <b>Locked rules agents can't game</b></td><td><code>RULES.br</code> + <code>RULES.lock</code> separate human specification from implementation. Every build proves every rule — pure spec predicates, panic-freedom, effect isolation, <code>forall</code>/<code>exists</code> array properties, <code>old(x)</code> transitions, IEEE-754 float finiteness/NaN-freedom, and total termination (<code>decreases</code>) — or nothing builds. Changing an approved rule stops the build (<code>E0613</code>); <code>brine rules --explain</code> renders every rule in plain English.</td></tr>
+<tr><td>🔌 <b>Embeddable verified cores</b></td><td><code>export fn</code> + <code>brine build --lib</code> emits a self-contained <code>.dll</code>/<code>.so</code>/<code>.dylib</code>, C11 header (<code>.h</code>), and typed zero-dependency Python 3 module (<code>.py</code>). Supports scalars, strings, flat structs with automatic runtime <code>invariant</code> boundary guards, zero-copy input views and zero-copy <code>BrineArray</code> buffer-protocol returns (<code>memoryview</code> / <code>numpy.asarray</code>), automatic boundary enforcement of <code>requires</code>, and isolated panic capture.</td></tr>
+<tr><td>⚡ <b>Natively parallel, bit-exact everywhere</b></td><td><code>par for</code>, <code>par [...]</code>, <code>par sum(...)</code> and <code>par(a, b)</code> are data-race free at compile time. Deterministic tree reductions produce the exact same IEEE-754 bits on 1 thread, 32 threads, NVIDIA CUDA, Apple Metal, and WebAssembly. Hot arrays stay resident on the GPU between constructs.</td></tr>
+<tr><td>🔒 <b>No <code>unsafe</code>, no unchecked mode</b></td><td>Overflow, out-of-bounds indexing, and division by zero always trap unless the compiler proved they cannot happen — then the check is removed. In <code>--proven</code> or <code>RULES.br</code>-covered code, zero runtime checks may remain.</td></tr>
+<tr><td>🧠 <b>Built-in LSP &amp; developer toolchain</b></td><td><code>brine lsp</code> ships a zero-dependency Language Server over stdio JSON-RPC with live diagnostics and SMT counterexamples on unsaved buffers, hover (types, contracts, <code>RULES.br</code> badges), go-to-definition, canonical <code>brine fmt</code> formatting, quick-fix code actions, and document symbols.</td></tr>
+<tr><td>🐍 <b>Python-like, self-hosted, zero deps</b></td><td>Python-like syntax with static types, structs with invariants, enums with exhaustive <code>match</code>, generics, <code>Option</code>/<code>Result</code> with <code>?</code>, <code>world</code> multi-process collectives, and WebAssembly (<code>--target wasm</code> / <code>web</code>). The compiler is written in brine, proves its own lexer panic-free and terminating under <code>compiler/RULES.br</code>, and requires only a C compiler.</td></tr>
 </table>
+
+## What brine proves — and what it doesn't
+
+Formal verification claims should be exact and honest:
+
+| Verified at compile time | Outside the proof |
+|---|---|
+| Array & string bounds, integer overflow, division/shift traps (eliminated when proven, trapped otherwise; 0 remaining in `RULES.br` / `--proven`) | Out-of-memory and stack exhaustion (runtime stops cleanly with a stack-overflow panic) |
+| `requires`, `ensures`, `invariant`, `prove`, pure helper functions & predicates (`fn is_sorted`), `old(x)` transitions, and `forall`/`exists` over ranges, arrays, writes, pushes, sorts, and `par [...]` | Arbitrary nonlinear integer identities and floating-point rounding/algebraic identities (floats prove NaN-freedom, finiteness, and sign soundness, and are guaranteed bit-exact IEEE-754 across targets) |
+| IEEE-754 float finiteness, NaN-freedom, and sign (`x.is_finite()`, `x.is_nan()`, `x.is_inf()`, `sqrt`, `abs`, `min`/`max`, arithmetic, interval bounds, and `par [...]` float maps) | Unchecked host-language callers (protected instead by automatic runtime `invariant` and `requires` boundary checks on every `export fn`) |
+| Total termination via `decreases` (loops, recursion, mutual recursion, lexicographic tuples) — required automatically in all `RULES.br`-covered code (`E0614`) | `extern fn` C code (trusted; listed explicitly in `brine rules --receipt` and forbidden under `effects m: none`) |
+| Data-race freedom (`par`), deadlock freedom (`world`), and call-graph effect isolation (`effects m: none`) | Hardware faults / OS kernel bugs |
+
+## Drop into Python, C, or Rust (`brine build --lib`)
+
+Mark any top-level functions with `export fn` and build with `--lib` (or `--target lib`):
+
+```sh
+brine build --lib --release examples/verified_core/core.br -o examples/verified_core/build/core
+python3 examples/verified_core/demo.py
+```
+
+* **Zero external dependencies:** the emitted `.dll`/`.so`/`.dylib` links only OS system libraries; the emitted `.py` uses only Python's standard `ctypes` and `array`.
+* **Zero-copy in AND out:** contiguous Python `array.array`, `memoryview`, `bytes`, and NumPy arrays pass straight into brine's parallel CPU/GPU kernels without copying (CoW protects the caller's buffer). Returned arrays come back as zero-copy `BrineArray` buffers supporting PEP 688 `memoryview(arr)`, zero-copy `numpy.asarray(arr)` via `__array_interface__`, `with arr:` deterministic cleanup, and Python `Sequence` equality with `list`/`tuple`. On 8M floats: **0.82 ms vs 187 ms (228x faster)** on reductions, and **15.3 ms** for a full 64 MB-in / 64 MB-out parallel verified map round-trip.
+* **Flat structs with runtime invariant guards:** export flat structs (`Order`) and struct arrays (`[Order]`) directly as C11 `typedef struct`s (verified at compile time with `_Static_assert`s) and Python `ctypes.Structure` classes. Every `struct invariant` and `requires` clause — including pure predicates and `forall` quantifiers — is enforced automatically at the boundary so untrusted C/Python callers cannot smuggle invalid data into verified brine code.
+* **Host-safe error & panic handling:** `Result[T, str]` maps cleanly to `ValueError` in Python (`BRINE_ERR` + `brine_lib_last_error()` in C), and even an unverified `assert` failure is caught cleanly without crashing the host interpreter.
+
+See [examples/verified_core/](examples/verified_core/) for the complete runnable example.
 
 ## Installation
 
@@ -95,7 +150,7 @@ To uninstall, delete `~/.brine` and the `PATH` line the installer added.
 ### Requirements
 
 brine needs a C compiler on your machine: `gcc` or `clang`, or MinGW on Windows.
-It uses it to build the runtime, to link, and for `--release` builds. Check
+It uses it to build the runtime, to link, and for `--release` and `--lib` builds. Check
 your setup with:
 
 ```sh
@@ -113,19 +168,17 @@ runs on the CPU.
 
 ### Supported platforms
 
-| Platform | Prebuilt | Native dev builds | GPU |
-|---|:---:|:---:|---|
-| Linux x86-64 | ✅ | ✅ | NVIDIA (CUDA) |
-| Linux ARM64 | ✅ | ✅ | NVIDIA (CUDA) |
-| Windows x86-64 | ✅ | ✅ | NVIDIA (CUDA) |
-| macOS Apple silicon | ✅ | via C | Apple GPU (Metal) |
-| macOS Intel | ✅ | via C | – |
+| Platform | Prebuilt | Native dev builds | Shared lib (`--lib`) | GPU |
+|---|:---:|:---:|:---:|---|
+| Linux x86-64 | ✅ | ✅ | `.so` + `.h` + `.py` | NVIDIA (CUDA) |
+| Linux ARM64 | ✅ | ✅ | `.so` + `.h` + `.py` | NVIDIA (CUDA) |
+| Windows x86-64 | ✅ | ✅ | `.dll` + `.h` + `.py` | NVIDIA (CUDA) |
+| macOS Apple silicon | ✅ | via C | `.dylib` + `.h` + `.py` | Apple GPU (Metal) |
+| macOS Intel | ✅ | via C | `.dylib` + `.h` + `.py` | – |
 
-"Native dev builds" means the compiler writes machine code itself (the whole
-compiler builds in under a second). Everywhere else, and for every `--release`
-build, it goes through C.
-
-Every platform can also build WebAssembly, for WASI runtimes and for browsers.
+"Native dev builds" means the compiler writes machine code itself. Everywhere
+else, and for `--release` and `--lib` builds, it goes through C. Every platform
+can also build WebAssembly (`--target wasm` and `--target web`).
 
 ### Your first project
 
@@ -183,7 +236,7 @@ fn main():
 
 | Construct | Meaning |
 |---|---|
-| `par for i in lo..hi:` | data-parallel loop over a thread pool |
+| `par for i in lo..hi:` | data-parallel loop over a thread pool or GPU |
 | `par [e for i in lo..hi]` | parallel map |
 | `par sum(e for ...)` | parallel reduction: `sum`, `product`, `min`, `max`, `any`, `all` |
 | `par(f(a), g(b))` | fork-join of independent expressions, returns a tuple |
@@ -220,10 +273,10 @@ error[E0501]: cannot assign to `total` inside a `par` body
 
 Reductions combine elements in one fixed order that depends only on how many
 there are, never on how many threads run. `par sum` over floats gives the same
-result on 1 thread, 32 threads or a GPU, and it is usually more accurate than a
-left-to-right sum. Integer reductions still trap on overflow.
+result on 1 thread, 32 threads, a GPU, or WebAssembly, and it is usually more
+accurate than a left-to-right sum. Integer reductions still trap on overflow.
 
-### GPUs, with no code changes
+### GPUs, with no code changes — and persistent VRAM residency
 
 A `par for`, `par [...]` or `par` reduction can run on an NVIDIA GPU (CUDA) or an
 Apple GPU (Metal). There is nothing to annotate and nothing to install beyond the
@@ -231,22 +284,28 @@ driver:
 
 * **The compiler decides what can run there.** Bodies that use numeric code,
   loops, structs and array reads and writes become GPU kernels.
-* **The runtime decides when.** It measures each construct on the CPU, estimates
-  the GPU's time including copies, and only uses the GPU when that's faster.
+* **Arrays stay resident on the GPU.** A bounded LRU device cache keeps hot
+  arrays in VRAM between `par` constructs (e.g., a `par [...]` map feeding a
+  `par sum(...)`, or repeated passes over a signal buffer) and invalidates them
+  automatically on any CPU write via brine's copy-on-write refcount (`BRINE_GPU_CACHE_MB`
+  tunes the cap, default 1024 MiB).
+* **The runtime decides when.** It measures each construct on the CPU, counts
+  already-cached arrays as zero upload bytes, and offloads when the GPU wins.
 * **The results don't change.** Kernels follow the CPU's floating-point rules
   exactly (no fused multiply-adds, exactly rounded `/` and `sqrt`). If a check
   fails on the GPU (overflow, bounds, a contract), the construct reruns on the CPU
   and panics with the usual message.
 
 ```sh
-brine run examples/find_signal.br --release              # GPU when it pays off
+brine run examples/find_signal.br --release                 # GPU when it pays off
 BRINE_GPU=off brine run examples/find_signal.br --release   # CPU only
 BRINE_GPU_LOG=1 brine run examples/find_signal.br --release # where each `par` ran, and why
 ```
 
-On an RTX 4090, an f32 n-body step runs about 8x faster than on all 32 threads
-of a Ryzen 9 9950X3D. See [bench/gpu](bench/gpu/README.md) for the numbers,
-including the cases where the CPU wins and `auto` keeps the work there.
+On an RTX 4090 vs a 32-thread Ryzen 9 9950X3D, warm cached GPU execution runs
+**7–9x faster** on 64M-element reductions and f32 n-body, and **4–6x faster**
+end-to-end on GPS signal acquisition ([examples/find_signal.br](examples/find_signal.br)).
+See [bench/gpu](bench/gpu/README.md) for full measurements.
 
 ### WebAssembly and the web
 
@@ -262,18 +321,12 @@ python3 -m http.server -d demo                         # then open http://localh
 
 A web build is a folder you can put on any static host. `index.html` shows what
 the program prints; replace it with your own page (rebuilding keeps it) and call
-`runInWorker` from `brine.js`. It runs the program in a Web Worker, so the page
-keeps drawing and the output shows up as it is printed (`run` takes the same
-arguments and runs it on the calling thread, e.g. in a worker of your own):
+`runInWorker` from `brine.js`:
 
 ```js
 import { runInWorker } from "./brine.js";
 const code = await runInWorker("program.wasm", { args: ["10"], stdout: (text) => show(text) });
 ```
-
-WebAssembly runs on one thread, so `par` constructs run in order (with the same
-results) and `world` programs run as one rank. In the browser, a program has no
-files and can't start processes.
 
 ### Many processes, no deadlocks
 
@@ -302,141 +355,97 @@ $ brine run world.br --ranks 4
 
 Every communication is collective, and the compiler checks that all ranks make
 the same calls in the same order, so a brine program can't hang waiting for a
-message that never comes:
+message that never comes (`E0510`).
+
+### Contracts, quantifiers, `old()`, and termination
 
 ```python
-fn main():
-    if world.rank() == 0:
-        let total = world.sum(1)
-        print(total)
+struct Counter:
+    val: int
+    invariant self.val >= 0
+
+    fn inc(ref self, by: int):
+        requires 0 < by <= 1_000_000 and self.val <= 1_000_000
+        ensures self.val == old(self.val) + by   # relates post-state to entry state
+        self.val += by
+
+fn gcd(a: int, b: int) -> int:
+    requires a >= 0 and b >= 0
+    decreases b                                  # proven to terminate (lexicographic tuples too)
+    if b == 0:
+        return a
+    return gcd(b, a % b)
+
+fn fill_nonneg(n: int) -> [int]:
+    requires 0 <= n <= 1000
+    ensures len(result) == n
+    ensures forall k in 0..len(result): result[k] >= 0
+    var out = [0] * n
+    for i in 0..n:
+        invariant len(out) == n
+        invariant forall k in 0..i: out[k] >= 0
+        out[i] = i
+    return out
 ```
 
-```text
-error[E0510]: some ranks might not reach this communication
- --> dead.br:3:21
-  |
-3 |         let total = world.sum(1)
-  |                     ^^^^^^^^^^^^ calls `world.sum`
-2 |     if world.rank() == 0:
-  |        ----------------- this may differ between ranks
-  |
-  = note: every rank must make the same `world` calls in the same order, otherwise the program could hang
-  = help: move the call out of the rank-dependent branch or loop; compute rank-specific values first, then communicate on every rank
-```
+`brine check --report` lists every runtime check the prover couldn't remove. With
+`proven = true` under `[check]` in `brine.toml` (or `--proven`), every remaining
+runtime check or `assert` is an error (`E0607`). Failed proofs show the known facts,
+the goal, and counterexample values the prover couldn't rule out.
 
-### Contracts the compiler proves
+### RULES.br: the locked specification layer
+
+Contracts say what each function does. `RULES.br` says what the whole program or
+library must do, in a file its owner approves and every build proves. When an AI
+agent writes the implementation:
+
+* Every rule in `RULES.br` is proven on every `build`, `check`, `run`, and `test`,
+  or nothing is built.
+* Everything a rule covers is proven **panic-free** (no remaining runtime checks,
+  `assert`, `panic`, `exit`, or `unwrap()` — `E0607`, `E0611`) **and totally
+  terminating** (`E0614`: every `while` loop and recursive cycle must be proven to
+  finish).
+* `effects m: none` enforces call-graph purity (`E0612`).
+* `brine rules approve` locks the rules and `rules/` vocabulary into `RULES.lock`
+  (protected by `CODEOWNERS`). If anyone — human or agent — edits a rule, the
+  build stops (`E0613`) until the owner approves it again.
+* `brine rules --explain` renders every rule in plain English for human review.
 
 ```python
-fn clamp(x: int, lo: int, hi: int) -> int:
-    requires lo <= hi                 # every caller must prove this
-    ensures lo <= result <= hi        # the compiler proves this
-    if x < lo:
-        return lo
-    if x > hi:
-        return hi
-    return x
+# examples/verified_core/RULES.br
+import core
 
-fn last(xs: [int]) -> int:
-    requires len(xs) >= 1
-    return xs[len(xs) - 1]            # in bounds: no runtime check
+rule "core has no hidden side effects":
+    effects core: none
 
-fn main():
-    let xs: [int] = []
-    print(last(xs))
+rule "clamped scores always stay in bounds" for xs: [int], lo: int, hi: int:
+    requires lo <= hi
+    let ys = core.clamp_scores(xs, lo, hi)
+    prove len(ys) == len(xs)
+    prove forall i in 0..len(ys): lo <= ys[i] <= hi
+
+rule "binary search is exact, panic-free, and terminates" for xs: [int], target: int:
+    requires forall i in 0..len(xs): forall j in i..len(xs): xs[i] <= xs[j]
+    let idx = core.binary_search(xs, target)
+    prove -1 <= idx < len(xs)
+    prove idx >= 0 or forall k in 0..len(xs): xs[k] != target
+    prove idx < 0 or xs[idx] == target
 ```
 
 ```text
-error[E0601]: cannot prove the precondition of `last`
-  --> proof.br:16:11
-   |
-16 |     print(last(xs))
-   |           ^^^^^^^^ this call might violate `requires len(xs) >= 1`
-11 |     requires len(xs) >= 1
-   |              ------------ precondition declared here
-   |
-   = note: with the values used here, this is always false
-   = help: add an `assert` before the call to check it at runtime, or a `requires` to this function so its callers must prove it
-```
-
-`brine check --report` lists every runtime check the prover couldn't remove, so
-you can add the facts that remove them:
-
-```text
-$ brine check examples/contracts.br --report
-   Checked contracts in 0.00s — 9 runtime checks proven unnecessary, 0 remain
-```
-
-A project can require that none remain: with `proven = true` under `[check]` in
-brine.toml (or `--proven`), every runtime check and `assert` the prover can't
-remove is an error, so code written by anyone, or by an AI, can't stop on a
-failed check. A failed proof shows values the prover can't rule out:
-
-```text
-error[E0602]: cannot prove the postcondition of `last_index`
- --> last.br:3:5
-  |
-2 |     ensures 0 <= result < len(xs)
-  |             --------------------- postcondition declared here
-3 |     return len(xs) - 1
-  |     ^^^^^^^^^^^^^^^^^^ this might return without `0 <= result < len(xs)` being true
-  |
-  = note: nothing is known here about the values involved
-  = note: to prove: len(xs) > 0
-  = note: values the prover can't rule out: len(xs) = 0
-  = help: strengthen the function's `requires`, add a loop `invariant`, or check the claim with `assert` before returning
-```
-
-### RULES.br: what the program promises
-
-Contracts say what each function does. `RULES.br` says what the whole program
-must do, in a file its owner writes and every build proves. When an agent writes
-the code, a rule that isn't proven means nothing is built: the agent can't ship
-code that breaks one, and it can't make a proof pass by stopping the program,
-because the code a rule covers can't `panic`, `exit` or fail a runtime check.
-
-```python
-# RULES.br
-from pump import Pump, new_pump, dose_for
-from rules.dosing import Settings     # rules/dosing.br: the owner's definitions
-
-rule "a day's insulin never goes over the daily limit" for p: Pump, reading: int:
-    let d = dose_for(p, reading)
-    prove p.delivered_today + d <= p.settings.daily_limit
-
-rule "a sensor glitch can never crash the controller":
-    proven pump.dose_for
-
-rule "dosing never touches files, the network, processes or the clock":
-    effects pump: none
-```
-
-```text
-$ brine build
-error[E0605]: cannot prove this claim
- --> RULES.br:7:11
-  |
-7 |     prove p.delivered_today + d <= p.settings.daily_limit
-  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the prover could not show this is always true
-  |
-  = note: rule "a day's insulin never goes over the daily limit" isn't proven, so nothing is built
-  = note: values the prover can't rule out: p.settings.daily_limit = 0, p.delivered_today = 0, d = 1
-  = help: change the code the rule covers (or add `ensures`, `invariant` and `requires` lines there) until this follows; don't change the rule unless its owner agrees
-```
-
-The owner approves the rules with `brine rules approve`, which records them in
-`RULES.lock`; a rule (or a file in `rules/`) that changes after that stops the
-build until they approve it again. `brine rules --explain` renders the rules in
-plain English so the owner can check they say what was meant, and `brine rules`
-shows which are proven:
-
-```text
-$ brine rules
-RULES.br: 3 rules, 3 proven
-  ✓ proven      a day's insulin never goes over the daily limit
-  ✓ proven      a sensor glitch can never crash the controller
-  ✓ proven      dosing never touches files, the network, processes or the clock
+$ brine rules examples/verified_core/core.br
+RULES.br: 5 rules, 5 proven
+  ✓ proven      core has no hidden side effects
+  ✓ proven      clamped scores always stay in bounds
+  ✓ proven      binary search is exact, panic-free, and terminates
+  ✓ proven      withdraw never overdraws or overflows
+  ✓ proven      sum_squares is panic-free and terminating
 done: yes, every rule is proven
 ```
+
+brine's own compiler uses `compiler/RULES.br` to prove its 1,280-line self-hosted
+lexer, register allocator, IR optimizer, and solver predicates pure, panic-free,
+and terminating on every build.
 
 ### Structs, enums and errors as values
 
@@ -496,33 +505,33 @@ test result: ok. 2 passed; 0 failed; finished in 0.03s
 
 | Command | What it does |
 |---|---|
-| `brine new <name>` / `brine init` | create a project |
+| `brine new <name>` / `brine init` | create a project (with starter `RULES.br` and `AGENTS.md`) |
 | `brine run [file] [-- args]` | build and run (`--release`, `--threads N`, `--ranks N`, `--target wasm`) |
-| `brine build` | build a binary (`--release`, `--debug`, `-o`, `--emit-c`, `--target wasm\|web`) |
+| `brine build` | build a binary or library (`--lib`, `--release`, `--debug`, `-o`, `--emit-c`, `--target host\|lib\|wasm\|web`) |
 | `brine check` | type-check and prove without building (`--report` lists remaining runtime checks) |
 | `brine test [filter]` | run `test "...":` blocks in parallel |
 | `brine fmt` | format sources (`--check`) |
-| `brine rules` | which rules in RULES.br are proven and approved (`approve`, `--explain`, `--receipt`) |
-| `brine spec-diff` | which `requires`/`ensures`/`invariant`s got weaker since a git revision (`--base main`) |
-| `brine debug` | debug build, then launch gdb or lldb |
-| `brine explain E0601` | explain an error code |
+| `brine rules` | which rules in `RULES.br` are proven and approved (`approve`, `--explain`, `--receipt`) |
+| `brine spec-diff` | which specs got weaker since a git revision (`--base main`) |
+| `brine debug` | debug build, then launch `gdb` or `lldb` |
+| `brine explain E0614` | explain an error code |
 | `brine guide` | the whole language on one page |
 | `brine doctor` | check your toolchain |
 
 Building, checking and testing take `--json` for machine-readable output, one
-JSON object per line. New projects come with a starter `RULES.br` and an `AGENTS.md`, so coding agents know how to work in
-them from the start.
+JSON object per line.
 
 ## Examples
 
 | Example | What it shows |
 |---|---|
-| [hello.br](examples/hello.br) | the smallest program |
+| [verified_core/](examples/verified_core/) | locked `RULES.br` (`forall`, `decreases`, `effects: none`) + `brine build --lib` imported directly from Python 3 |
+| [find_signal.br](examples/find_signal.br) | finding GPS satellites in noise: proofs and persistent GPU execution together |
+| [contracts.br](examples/contracts.br) | `requires`, `ensures`, `invariant`, and a binary with zero runtime checks left |
 | [parallel.br](examples/parallel.br) | `par` maps, reductions, loops and fork-join |
-| [contracts.br](examples/contracts.br) | `requires`, `ensures`, `invariant`, and a binary with no runtime checks left |
 | [world.br](examples/world.br) | multi-process: collectives, ring messages, all-to-all |
 | [shapes/](examples/shapes/) | structs, enums, methods, `match` and modules |
-| [find_signal.br](examples/find_signal.br) | finding GPS satellites in noise: proofs and the GPU together |
+| [hello.br](examples/hello.br) | the smallest program |
 
 ## Documentation
 
@@ -535,13 +544,12 @@ them from the start.
 ## Status
 
 brine is young (v0.x): the language and tools still change between minor
-releases. It runs on Linux, macOS and Windows, and its compiler, written in
-brine, builds itself to a fixed point on every CI run.
+releases. It runs on Linux, macOS and Windows, and its self-hosted compiler
+builds itself to a bit-exact fixed point on every CI run.
 
 Next on the [roadmap](docs/DESIGN.md#5-roadmap): Mach-O output for native dev
 builds on Apple silicon, a built-in linker so builds don't need a C toolchain,
-keeping arrays on the GPU between constructs, AMD and Intel GPUs through Vulkan,
-quantifiers in contracts, an LSP server and a package manager.
+AMD and Intel GPUs through Vulkan, an LSP server, and a package manager.
 
 ## Contributing
 

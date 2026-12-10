@@ -1,0 +1,275 @@
+# Crash-safe Write-Ahead Log (WAL) with CRC-32C framing, LSN monotonicity, checkpoints, and replay.
+from rules.spec import CodecError, MAX_BLOCK_BYTES
+from model import Record, encode_record, decode_record
+import codec
+
+const WAL_MAGIC: u32 = 0x57414c31
+const WAL_REC_HEADER_LEN = 20
+
+const WAL_OP_PUT: u8 = 1
+const WAL_OP_DELETE: u8 = 2
+const WAL_OP_CHECKPOINT: u8 = 3
+const WAL_OP_COMMIT: u8 = 4
+
+enum WalEntryKind:
+    Put(rec: Record)
+    Delete(key: int)
+    Checkpoint(generation: int)
+    CommitBatch(batch_id: int, count: int)
+
+struct WalEntry:
+    lsn: int
+    kind: WalEntryKind
+
+    invariant 1 <= self.lsn
+
+struct WalReplayResult:
+    entries: [WalEntry]
+    last_lsn: int
+    last_checkpoint_gen: int
+    corrupt_tail_bytes: int
+    valid_bytes: int
+
+    invariant 0 <= self.last_lsn
+    invariant 0 <= self.last_checkpoint_gen
+    invariant 0 <= self.corrupt_tail_bytes
+    invariant 0 <= self.valid_bytes
+
+# Wire layout per WAL record:
+#   [0..4]   WAL_MAGIC (u32 LE)
+#   [4..12]  lsn (u64 LE, >= 1)
+#   [12]     op tag (1=Put, 2=Delete, 3=Checkpoint, 4=CommitBatch)
+#   [13..16] reserved (0, 0, 0)
+#   [16..20] payload_len (u32 LE)
+#   [20..20+payload_len] payload
+#   [20+payload_len..24+payload_len] crc32c over bytes [0..20+payload_len]
+
+fn encode_wal_entry(entry: WalEntry) -> Result[[u8], CodecError]:
+    var payload: [u8] = []
+    var tag = WAL_OP_PUT
+    match entry.kind:
+        case WalEntryKind.Put(rec):
+            tag = WAL_OP_PUT
+            encode_record(ref payload, rec)?
+        case WalEntryKind.Delete(key):
+            tag = WAL_OP_DELETE
+            codec.append_vari64(ref payload, key)
+        case WalEntryKind.Checkpoint(gen):
+            if gen < 0:
+                return Err(CodecError.InvalidTag)
+            tag = WAL_OP_CHECKPOINT
+            codec.append_varu64(ref payload, u64(gen))
+        case WalEntryKind.CommitBatch(bid, cnt):
+            if bid < 0 or cnt < 0:
+                return Err(CodecError.InvalidTag)
+            tag = WAL_OP_COMMIT
+            codec.append_varu64(ref payload, u64(bid))
+            codec.append_varu64(ref payload, u64(cnt))
+
+    if len(payload) > MAX_BLOCK_BYTES:
+        return Err(CodecError.LengthLimitExceeded)
+
+    var out: [u8] = []
+    codec.append_u32_le(ref out, WAL_MAGIC)
+    codec.append_u64_le(ref out, u64(entry.lsn))
+    out.push(tag)
+    out.push(u8(0))
+    out.push(u8(0))
+    out.push(u8(0))
+    codec.append_u32_le(ref out, u32(len(payload)))
+    out.extend(payload)
+    let crc = codec.crc32c(out)
+    codec.append_u32_le(ref out, crc)
+    return Ok(out)
+
+struct DecodedWalEntry:
+    entry: WalEntry
+    next_offset: int
+
+    invariant 0 <= self.next_offset
+
+fn decode_wal_entry(buf: [u8], off: int) -> Result[DecodedWalEntry, CodecError]:
+    if off < 0 or off > len(buf) or len(buf) - off < WAL_REC_HEADER_LEN + 4:
+        return Err(CodecError.TruncatedInput)
+    let magic = codec.read_u32_checked(buf, off)
+    if magic != WAL_MAGIC:
+        return Err(CodecError.BadMagic)
+    let lsn_u = codec.read_u64_checked(buf, off + 4)
+    if lsn_u < u64(1) or lsn_u > u64(1000000000000):
+        return Err(CodecError.InvalidTag)
+    let lsn = int(lsn_u)
+    let tag = buf[off + 12]
+    if buf[off + 13] != u8(0) or buf[off + 14] != u8(0) or buf[off + 15] != u8(0):
+        return Err(CodecError.InvalidTag)
+    let plen_u = codec.read_u32_checked(buf, off + 16)
+    if plen_u > u32(MAX_BLOCK_BYTES):
+        return Err(CodecError.LengthLimitExceeded)
+    let plen = int(plen_u)
+    let pstart = off + WAL_REC_HEADER_LEN
+    if len(buf) - pstart < plen + 4:
+        return Err(CodecError.TruncatedInput)
+    let crc_off = pstart + plen
+    let stored_crc = codec.read_u32_checked(buf, crc_off)
+    let calc_crc = codec.crc32c_slice(buf, off, crc_off)
+    if stored_crc != calc_crc:
+        return Err(CodecError.CorruptChecksum)
+
+    let payload = buf[pstart:crc_off]
+    let next_off = crc_off + 4
+    if tag == WAL_OP_PUT:
+        let dr = decode_record(payload, 0)?
+        if dr.next_offset != len(payload):
+            return Err(CodecError.TrailingGarbage)
+        return Ok(DecodedWalEntry(entry=WalEntry(lsn=lsn, kind=WalEntryKind.Put(dr.rec)), next_offset=next_off))
+    if tag == WAL_OP_DELETE:
+        let kr = codec.decode_vari64(payload, 0)?
+        if kr.next_offset != len(payload):
+            return Err(CodecError.TrailingGarbage)
+        return Ok(DecodedWalEntry(entry=WalEntry(lsn=lsn, kind=WalEntryKind.Delete(kr.value)), next_offset=next_off))
+    if tag == WAL_OP_CHECKPOINT:
+        let gr = codec.decode_varu64(payload, 0)?
+        if gr.value > u64(1000000000) or gr.next_offset != len(payload):
+            return Err(CodecError.InvalidTag)
+        return Ok(DecodedWalEntry(entry=WalEntry(lsn=lsn, kind=WalEntryKind.Checkpoint(int(gr.value))), next_offset=next_off))
+    if tag == WAL_OP_COMMIT:
+        let br = codec.decode_varu64(payload, 0)?
+        let cr = codec.decode_varu64(payload, br.next_offset)?
+        if br.value > u64(1000000000) or cr.value > u64(1000000000) or cr.next_offset != len(payload):
+            return Err(CodecError.InvalidTag)
+        return Ok(
+            DecodedWalEntry(
+                entry=WalEntry(lsn=lsn, kind=WalEntryKind.CommitBatch(int(br.value), int(cr.value))),
+                next_offset=next_off
+            )
+        )
+    return Err(CodecError.InvalidTag)
+
+# Replay a raw WAL buffer stopping cleanly at any torn/corrupt tail or non-monotonic LSN.
+fn replay_wal_bytes(buf: [u8]) -> WalReplayResult:
+    var entries: [WalEntry] = []
+    var off = 0
+    var last_lsn = 0
+    var last_cp = 0
+    let n = len(buf)
+    while off < n:
+        invariant 0 <= off <= n
+        invariant 0 <= last_lsn
+        invariant 0 <= last_cp
+        match decode_wal_entry(buf, off):
+            case Ok(dec):
+                if dec.entry.lsn <= last_lsn:
+                    break
+                if dec.next_offset <= off or dec.next_offset > n:
+                    break
+                last_lsn = dec.entry.lsn
+                match dec.entry.kind:
+                    case WalEntryKind.Checkpoint(gen):
+                        if gen > last_cp:
+                            last_cp = gen
+                    case _:
+                        pass
+                entries.push(dec.entry)
+                off = dec.next_offset
+            case Err(_):
+                break
+    return WalReplayResult(
+        entries=entries,
+        last_lsn=last_lsn,
+        last_checkpoint_gen=last_cp,
+        corrupt_tail_bytes=n - off,
+        valid_bytes=off
+    )
+
+# Materialize live records from WAL replay entries (last Put wins, Delete removes).
+fn materialize_wal(entries: [WalEntry]) -> [Record]:
+    var live: {int: Record} = {}
+    for e in entries:
+        match e.kind:
+            case WalEntryKind.Put(rec):
+                live[rec.key] = rec
+            case WalEntryKind.Delete(key):
+                live.remove(key)
+            case WalEntryKind.Checkpoint(_) | WalEntryKind.CommitBatch(_, _):
+                pass
+    var out: [Record] = []
+    for k in live:
+        out.push(live[k])
+    return out
+
+# ---- On-Disk WAL Segment Writer & Crash Recovery ----
+
+struct WalWriter:
+    path: str
+    next_lsn: int
+    bytes_written: int
+    pending_puts: int
+
+    invariant 1 <= self.next_lsn
+    invariant 0 <= self.bytes_written
+    invariant 0 <= self.pending_puts
+
+    fn append_entry(ref self, kind: WalEntryKind) -> Result[int, str]:
+        let lsn = self.next_lsn
+        let entry = WalEntry(lsn=lsn, kind=kind)
+        var wire: [u8] = []
+        match encode_wal_entry(entry):
+            case Ok(b):
+                wire = b
+            case Err(e):
+                return Err("wal encode failed: " + codec.codec_error_name(e))
+        os.append_bytes(self.path, wire)?
+        if self.next_lsn < 1000000000000:
+            self.next_lsn += 1
+        if self.bytes_written <= 1000000000000 - len(wire):
+            self.bytes_written += len(wire)
+        return Ok(lsn)
+
+    fn append_put(ref self, rec: Record) -> Result[int, str]:
+        let lsn = self.append_entry(WalEntryKind.Put(rec))?
+        if self.pending_puts < 1000000000:
+            self.pending_puts += 1
+        return Ok(lsn)
+
+    fn append_delete(ref self, key: int) -> Result[int, str]:
+        return self.append_entry(WalEntryKind.Delete(key))
+
+    fn append_checkpoint(ref self, gen: int) -> Result[int, str]:
+        requires 0 <= gen
+        let lsn = self.append_entry(WalEntryKind.Checkpoint(gen))?
+        self.pending_puts = 0
+        return Ok(lsn)
+
+    fn append_commit_batch(ref self, batch_id: int) -> Result[int, str]:
+        requires 0 <= batch_id
+        let cnt = self.pending_puts
+        let lsn = self.append_entry(WalEntryKind.CommitBatch(batch_id, cnt))?
+        self.pending_puts = 0
+        return Ok(lsn)
+
+fn open_wal_writer(dir: str, segment_id: int) -> Result[WalWriter, str]:
+    requires 0 <= segment_id
+    os.make_dir(dir)?
+    let path = f"{dir}/wal_{segment_id:06}.log"
+    if file_exists(path):
+        let existing = os.read_bytes(path)?
+        let rep = replay_wal_bytes(existing)
+        # If there was a torn tail, truncate cleanly to the last valid frame atomically.
+        if rep.corrupt_tail_bytes > 0:
+            let clean = existing[:rep.valid_bytes]
+            let tmp = path + ".heal"
+            os.write_bytes(tmp, clean)?
+            os.rename(tmp, path)?
+        return Ok(
+            WalWriter(
+                path=path,
+                next_lsn=rep.last_lsn + 1,
+                bytes_written=rep.valid_bytes,
+                pending_puts=0
+            )
+        )
+    os.write_bytes(path, [])?
+    return Ok(WalWriter(path=path, next_lsn=1, bytes_written=0, pending_puts=0))
+
+fn read_and_replay_wal(path: str) -> Result[WalReplayResult, str]:
+    let buf = os.read_bytes(path)?
+    return Ok(replay_wal_bytes(buf))

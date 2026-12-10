@@ -1,0 +1,349 @@
+diff --git a/compiler/a64.br b/compiler/a64.br
+index 080c797..9284dd9 100644
+--- a/compiler/a64.br
++++ b/compiler/a64.br
+@@ -1317,8 +1317,8 @@ struct A:
+                 self.op_ret(x)
+             case Op.Unreachable:
+                 self.call_rt("brine_unreachable", [])
+-            case Op.Phi:
+-                panic("a64: phis only exist inside ssa.br")
++            case Op.Phi | Op.Select:
++                panic("a64: phis and selects only exist for the x86-64 backend (ssa.br)")
+             case Op.Line:
+                 if self.dbg:
+                     self.line_row(x)
+diff --git a/compiler/ir.br b/compiler/ir.br
+index 48c12dd..c97ab8f 100644
+--- a/compiler/ir.br
++++ b/compiler/ir.br
+@@ -193,6 +193,8 @@ enum Op:
+     # d = the value of args[2i + 1] when control came from the block of label
+     # args[2i] (only inside ssa.br; flat code never has phis)
+     Phi
++    # d = a if c (Bool) else b (made by ssa.br, for the x86-64 backend)
++    Select
+ 
+     fn name(self) -> str:
+         match self:
+@@ -284,6 +286,8 @@ enum Op:
+                 return "line"
+             case Op.Phi:
+                 return "phi"
++            case Op.Select:
++                return "select"
+ 
+ struct Inst:
+     op: Op
+@@ -745,6 +749,8 @@ fn dump_inst(f: Func, x: Inst) -> str:
+             return "  unreachable"
+         case Op.Line:
+             return f"  line {x.n} {x.s}"
++        case Op.Select:
++            return f"  {d}select %{x.c} ? %{x.a} : %{x.b}"
+         case _:
+             return f"  {d}{nm} %{x.a}, %{x.b}"
+ 
+diff --git a/compiler/ir_c.br b/compiler/ir_c.br
+index 90a5e4b..e019b83 100644
+--- a/compiler/ir_c.br
++++ b/compiler/ir_c.br
+@@ -474,7 +474,7 @@ fn inst_c(f: Func, x: Inst) -> str:
+             return f"    return {a};\n"
+         case Op.Unreachable:
+             return "    brine_unreachable();\n"
+-        case Op.Phi:
+-            panic("ir_c: phis only exist inside ssa.br")
++        case Op.Phi | Op.Select:
++            panic("ir_c: phis and selects only exist for the x86-64 backend (ssa.br)")
+         case Op.Line:
+             return f"#line {x.n} \"{path_lit(x.s)}\"\n"
+diff --git a/compiler/opt.br b/compiler/opt.br
+index c2896a7..f0ae95b 100644
+--- a/compiler/opt.br
++++ b/compiler/opt.br
+@@ -42,7 +42,16 @@ fn reads(x: Inst, nv: int) -> [int]:
+     if x.b >= 0 and x.b < nv:
+         r.push(x.b)
+     # c is a vreg only for these (elsewhere it is an immediate or unused)
+-    if (x.op == Op.AddO or x.op == Op.SubO or x.op == Op.MulO or x.op == Op.IdxChk) and x.c >= 0:
++    if (
++        (
++            x.op == Op.AddO
++            or x.op == Op.SubO
++            or x.op == Op.MulO
++            or x.op == Op.IdxChk
++            or x.op == Op.Select
++        )
++        and x.c >= 0
++    ):
+         r.push(x.c)
+     if x.op == Op.Call or x.op == Op.CallInd:
+         r.extend(x.args)
+diff --git a/compiler/ssa.br b/compiler/ssa.br
+index 3979081..0941045 100644
+--- a/compiler/ssa.br
++++ b/compiler/ssa.br
+@@ -84,7 +84,7 @@ fn uses(x: Inst) -> [int]:
+                 r.push(x.a)
+             if x.b >= 0:
+                 r.push(x.b)
+-            if is_check(x.op) and x.c >= 0:
++            if (is_check(x.op) or x.op == Op.Select) and x.c >= 0:
+                 r.push(x.c)
+             return r
+ 
+@@ -116,7 +116,7 @@ fn map_uses(x: Inst, m: [int]) -> Inst:
+                 y.a = m[x.a]
+             if x.b >= 0:
+                 y.b = m[x.b]
+-            if is_check(x.op) and x.c >= 0:
++            if (is_check(x.op) or x.op == Op.Select) and x.c >= 0:
+                 y.c = m[x.c]
+     return y
+ 
+@@ -1020,6 +1020,144 @@ fn addressing(ref sf: SF):
+                     y.n = x.n + off[x.a]
+                     sf.bs[bi].code[i] = y
+ 
++# ================================================================ if-conversion
++
++# The instructions of an arm that can run unconditionally instead (at most
++# `most` cheap ones, then a jump), or none.
++fn arm_code(sf: SF, b: int, def_b: [int], def_i: [int], most: int) -> Option[[Inst]]:
++    let code = sf.bs[b].code
++    let m = len(code)
++    if m - 1 > most or code[m - 1].op != Op.Jmp:
++        return None
++    var out: [Inst] = []
++    for x in code[0:m - 1]:
++        if x.op == Op.Phi or x.op == Op.Div or x.op == Op.Rem:
++            return None
++        if not speculatable(x, sf, def_b, def_i):
++            return None
++        out.push(x)
++    return Some(out)
++
++# A branch to two small arms that meet again (or to one arm and the join)
++# runs both arms and picks the values with selects, which x64.br compiles to
++# cmov: no branch to mispredict where the condition is data, like the lanes of
++# an interleaved loop.
++fn ifconv(ref sf: SF):
++    var changed = true
++    var rounds = 0
++    while changed and rounds < 8:
++        changed = false
++        rounds += 1
++        # blocks changed this round (their preds are stale until relink)
++        var busy = [false] * len(sf.bs)
++        let nv = len(sf.f.vk)
++        var def_b = [-1] * nv
++        var def_i = [-1] * nv
++        for b in 0..len(sf.bs):
++            for i, x in enumerate(sf.bs[b].code):
++                if x.d >= 0:
++                    def_b[x.d] = b
++                    def_i[x.d] = i
++        for b in 0..len(sf.bs):
++            let m = len(sf.bs[b].code)
++            let t = sf.bs[b].code[m - 1]
++            if busy[b] or (t.op != Op.Br and t.op != Op.BrNot):
++                continue
++            # when the condition holds, and when it doesn't
++            let lt = t.n if t.op == Op.Br else t.c
++            let lf = t.c if t.op == Op.Br else t.n
++            let bt = sf.lab[lt]
++            let bf = sf.lab[lf]
++            if bt == b or bf == b or bt == bf or busy[bt] or busy[bf]:
++                continue
++            # each side is an arm (one pred, a few instructions, then a jump)
++            # or the join itself
++            var join = -1
++            var ct: [Inst] = []
++            var cf: [Inst] = []
++            var at = false
++            var af = false
++            match arm_code(sf, bt, def_b, def_i, 6):
++                case Some(c):
++                    if len(sf.bs[bt].pred) == 1:
++                        at = true
++                        ct = c
++                case None:
++                    pass
++            match arm_code(sf, bf, def_b, def_i, 6):
++                case Some(c):
++                    if len(sf.bs[bf].pred) == 1:
++                        af = true
++                        cf = c
++                case None:
++                    pass
++            let jt = sf.lab[sf.bs[bt].code[len(sf.bs[bt].code) - 1].n] if at else bt
++            let jf = sf.lab[sf.bs[bf].code[len(sf.bs[bf].code) - 1].n] if af else bf
++            if at and af and jt == jf:
++                join = jt
++            elif at and jt == bf:
++                join = bf
++                af = false
++                cf = []
++            elif af and jf == bt:
++                join = bt
++                at = false
++                ct = []
++            else:
++                continue
++            if join == b or busy[join]:
++                continue
++            # the labels the join's phis name for each side
++            let pt = sf.bs[bt].label if at else sf.bs[b].label
++            let pf = sf.bs[bf].label if af else sf.bs[b].label
++            var code = sf.bs[b].code[0:m - 1]
++            code.extend(ct)
++            code.extend(cf)
++            var jcode = sf.bs[join].code
++            var ok = true
++            for j in 0..len(jcode):
++                let x = jcode[j]
++                if x.op != Op.Phi:
++                    break
++                var vt = -1
++                var vf = -1
++                var rest: [int] = []
++                var q = 0
++                while q < len(x.args):
++                    let l = x.args[q]
++                    if l == pt and vt < 0:
++                        vt = x.args[q + 1]
++                    elif l == pf and vf < 0:
++                        vf = x.args[q + 1]
++                    else:
++                        rest.push(l)
++                        rest.push(x.args[q + 1])
++                    q += 2
++                # a select moves one register; 128-bit values keep the branch
++                if vt < 0 or vf < 0 or (vt != vf and (sf.f.vk[x.d].is_wide() or sf.f.vk[x.d].is_float())):
++                    ok = false
++                    break
++                var v = vt
++                if vt != vf:
++                    v = len(sf.f.vk)
++                    sf.f.vk.push(sf.f.vk[x.d])
++                    code.push(mk(Op.Select, v, vt, vf, t.a, 0))
++                rest.push(sf.bs[b].label)
++                rest.push(v)
++                jcode[j].args = rest
++            if not ok:
++                continue
++            code.push(mk(Op.Jmp, -1, -1, -1, -1, sf.bs[join].label))
++            sf.bs[b].code = code
++            sf.bs[join].code = jcode
++            busy[b] = true
++            busy[bt] = true
++            busy[bf] = true
++            busy[join] = true
++            changed = true
++        if changed:
++            relink(ref sf)
++
+ fn log2i(v: int) -> int:
+     var n = 0
+     while (1 << n) < v:
+@@ -1149,6 +1287,8 @@ fn gvn_key(x: Inst, vk: [K]) -> str:
+             return f"{x.op.name()}|{vk[x.d].name()}|{x.a}|{x.b}"
+         case Op.Global:
+             return f"global|{x.s}"
++        case Op.Select:
++            return f"select|{vk[x.d].name()}|{x.a}|{x.b}|{x.c}"
+         case Op.SlotAddr:
+             return f"slot|{x.a}"
+         case _:
+@@ -1724,6 +1864,8 @@ fn optimize(f: Func) -> Func:
+     addressing(ref sf)
+     gvn(ref sf)
+     copies(ref sf)
++    ifconv(ref sf)
++    copies(ref sf)
+     licm(ref sf)
+     gvn(ref sf)
+     copies(ref sf)
+diff --git a/compiler/x64.br b/compiler/x64.br
+index b080d5b..ffdbf86 100644
+--- a/compiler/x64.br
++++ b/compiler/x64.br
+@@ -1788,6 +1788,8 @@ struct X:
+                 self.op_ret(x)
+             case Op.Unreachable:
+                 self.call_rt("brine_unreachable", [])
++            case Op.Select:
++                self.select(x)
+             case Op.Phi:
+                 panic("x64: phis only exist inside ssa.br")
+             case Op.Line:
+@@ -1796,6 +1798,31 @@ struct X:
+         return i + 1
+ 
+     # A jump table in .text after the jump: 32-bit offsets from its start.
++    # d = a if c else b: b into rax, cmovne a (floats by their bits)
++    fn select(ref self, x: Inst):
++        if self.fold[x.c] == F_CONST:
++            self.ld(RAX, x.a if self.fval[x.c] != 0 else x.b)
++            self.st(RAX, x.d)
++            return
++        self.ld(RAX, x.b)
++        var src = -1
++        if self.fold[x.a] == F_NONE and self.reg[x.a] >= 0:
++            src = self.reg[x.a]
++        elif not self.inmem(x.a):
++            self.ld(RCX, x.a)
++            src = RCX
++        # (the loads leave the flags alone; mov_ri of 0 doesn't, so it's first)
++        if self.fold[x.c] == F_NONE and self.reg[x.c] >= 0:
++            self.rr8(132, self.reg[x.c], self.reg[x.c])
++        else:
++            self.rm(0, 0, 128, 7, self.vm(x.c), 1)
++            self.b(0)
++        if src >= 0:
++            self.rr(0, 1, 3909, RAX, src)
++        else:
++            self.rm(0, 1, 3909, RAX, self.vm(x.a), 0)
++        self.st(RAX, x.d)
++
+     fn switch(ref self, x: Inst):
+         self.ld(RAX, x.a)
+         if x.n != 0:
+diff --git a/tests/programs/int128.br b/tests/programs/int128.br
+index 1906397..fd77a03 100644
+--- a/tests/programs/int128.br
++++ b/tests/programs/int128.br
+@@ -37,11 +37,21 @@ fn proofs():
+     prove a > 5
+     print(inc(5), half(u128(9)))
+ 
++# a 128-bit value picked by a condition (a branch, not a 64-bit select)
++fn picks():
++    let vs: [i128] = [7, -5, 18446744073709551617]
++    var out: [i128] = []
++    for a in vs:
++        out.push(18446744073709551617 if a < 0 else -1)
++        out.push(a * 2 if a > 0 else a - 18446744073709551617)
++    print(out)
++
+ const U128_TOP: u128 = 340282366920938463463374607431768211455
+ 
+ fn main():
+     basics()
+     proofs()
++    picks()
+     let top: u128 = 0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff
+     print(top == U128_TOP, top, top / 3, top - 170141183460469231731687303715884105728)
+     let low: i128 = -170141183460469231731687303715884105728
+diff --git a/tests/programs/int128.out b/tests/programs/int128.out
+index 9f159ad..84ca647 100644
+--- a/tests/programs/int128.out
++++ b/tests/programs/int128.out
+@@ -8,5 +8,6 @@ big 2
+       170141183460469231731687303715884105727| 3.402823669209385e+38 [12345678901234567890123, -12345678901234567890123]
+ 200 -3
+ 6 4
++[-1, 14, 18446744073709551617, -18446744073709551622, -1, 36893488147419103234]
+ true 340282366920938463463374607431768211455 113427455640312821154458202477256070485 170141183460469231731687303715884105727
+ -170141183460469231731687303715884105728 -170141183460469231731687303715884105727

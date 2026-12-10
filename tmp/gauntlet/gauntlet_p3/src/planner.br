@@ -1,0 +1,516 @@
+# Pipeline query DSL lexer/parser, recursive ExecutionPlan IR, optimizer, and cost model.
+# Pure compute module (`effects planner: none`).
+from rules.spec import SortOrder, AggKind, PlanConfig, default_plan_config
+from model import Schema, Value, FieldRef, CmpKind, FilterExpr, simplify_filter
+
+enum TokKind:
+    Word(text: str)
+    IntLit(v: int)
+    FloatLit(v: float)
+    StrLit(text: str)
+    Pipe
+    LParen
+    RParen
+    Comma
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    Eof
+
+struct Token:
+    kind: TokKind
+    pos: int
+
+    invariant 0 <= self.pos
+
+fn is_ident_char(b: u8) -> bool:
+    return (
+        (b >= u8(65) and b <= u8(90))
+        or (b >= u8(97) and b <= u8(122))
+        or (b >= u8(48) and b <= u8(57))
+        or b == u8(95)
+        or b == u8(46)
+        or b == u8(47)
+    )
+
+fn tokenize_query(src: str) -> Result[[Token], str]:
+    let bs = src.bytes()
+    let n = len(bs)
+    var i = 0
+    var toks: [Token] = []
+    while i < n:
+        invariant 0 <= i <= n
+        let b = bs[i]
+        if b == u8(32) or b == u8(9) or b == u8(10) or b == u8(13):
+            i += 1
+            continue
+        let start = i
+        if b == u8(124):
+            toks.push(Token(kind=TokKind.Pipe, pos=start))
+            i += 1
+        elif b == u8(40):
+            toks.push(Token(kind=TokKind.LParen, pos=start))
+            i += 1
+        elif b == u8(41):
+            toks.push(Token(kind=TokKind.RParen, pos=start))
+            i += 1
+        elif b == u8(44):
+            toks.push(Token(kind=TokKind.Comma, pos=start))
+            i += 1
+        elif b == u8(61):
+            if i + 1 < n and bs[i + 1] == u8(61):
+                i += 2
+            else:
+                i += 1
+            toks.push(Token(kind=TokKind.Eq, pos=start))
+        elif b == u8(33):
+            if i + 1 < n and bs[i + 1] == u8(61):
+                toks.push(Token(kind=TokKind.Ne, pos=start))
+                i += 2
+            else:
+                return Err(f"unexpected `!` at offset {start}")
+        elif b == u8(60):
+            if i + 1 < n and bs[i + 1] == u8(61):
+                toks.push(Token(kind=TokKind.Le, pos=start))
+                i += 2
+            else:
+                toks.push(Token(kind=TokKind.Lt, pos=start))
+                i += 1
+        elif b == u8(62):
+            if i + 1 < n and bs[i + 1] == u8(61):
+                toks.push(Token(kind=TokKind.Ge, pos=start))
+                i += 2
+            else:
+                toks.push(Token(kind=TokKind.Gt, pos=start))
+                i += 1
+        elif b == u8(34):
+            i += 1
+            var chars: [u8] = []
+            var closed = false
+            while i < n:
+                invariant 0 <= i <= n
+                if bs[i] == u8(34):
+                    i += 1
+                    closed = true
+                    break
+                chars.push(bs[i])
+                i += 1
+            if not closed:
+                return Err(f"unterminated string literal at offset {start}")
+            var text = ""
+            match str.from_utf8(chars):
+                case Ok(s):
+                    text = s
+                case Err(_):
+                    return Err(f"invalid utf-8 in string at {start}")
+            toks.push(Token(kind=TokKind.StrLit(text), pos=start))
+        elif (b >= u8(48) and b <= u8(57)) or (b == u8(45) and i + 1 < n and bs[i + 1] >= u8(48) and bs[i + 1] <= u8(57)):
+            var is_float = false
+            if b == u8(45):
+                i += 1
+            while i < n and ((bs[i] >= u8(48) and bs[i] <= u8(57)) or bs[i] == u8(46)):
+                invariant start <= i <= n
+                if bs[i] == u8(46):
+                    is_float = true
+                i += 1
+            let raw = src[start:i]
+            if is_float:
+                match raw.to_float():
+                    case Some(fv):
+                        toks.push(Token(kind=TokKind.FloatLit(fv), pos=start))
+                    case None:
+                        return Err(f"bad float literal `{raw}` at {start}")
+            else:
+                match raw.to_int():
+                    case Some(iv):
+                        toks.push(Token(kind=TokKind.IntLit(iv), pos=start))
+                    case None:
+                        return Err(f"bad int literal `{raw}` at {start}")
+        elif is_ident_char(b):
+            while i < n and is_ident_char(bs[i]):
+                invariant start <= i <= n
+                i += 1
+            toks.push(Token(kind=TokKind.Word(src[start:i]), pos=start))
+        else:
+            return Err(f"unexpected byte {int(b)} at offset {start}")
+    toks.push(Token(kind=TokKind.Eof, pos=n))
+    return Ok(toks)
+
+# ---- Recursive Execution Plan Tree ----
+
+enum PlanNode:
+    Scan(source: str)
+    Filter(input: PlanNode, pred: FilterExpr)
+    GroupAgg(input: PlanNode, kind: AggKind, field_idx: int, track_distinct: bool)
+    Sort(input: PlanNode, order: SortOrder)
+    Limit(input: PlanNode, n: int)
+    Dedup(input: PlanNode)
+
+struct QueryParser:
+    toks: [Token]
+    pos: int
+    schema: Schema
+
+    invariant 0 <= self.pos
+
+    fn peek(self) -> Token:
+        if self.pos < len(self.toks):
+            return self.toks[self.pos]
+        return Token(kind=TokKind.Eof, pos=0)
+
+    fn advance(ref self) -> Token:
+        let t = self.peek()
+        if self.pos < len(self.toks):
+            self.pos += 1
+        return t
+
+    fn expect_word(ref self) -> Result[str, str]:
+        let t = self.advance()
+        match t.kind:
+            case TokKind.Word(w):
+                return Ok(w)
+            case _:
+                return Err(f"expected identifier at offset {t.pos}")
+
+    fn parse_field_ref(ref self) -> Result[FieldRef, str]:
+        let w = self.expect_word()?
+        let lw = w.lower()
+        if lw == "key":
+            return Ok(FieldRef.KeyCol)
+        if lw == "seq":
+            return Ok(FieldRef.SeqCol)
+        if lw == "group":
+            return Ok(FieldRef.GroupCol)
+        match self.schema.find_col(w):
+            case Some(idx):
+                return Ok(FieldRef.ColIndex(idx))
+            case None:
+                return Err(f"unknown column `{w}` in schema `{self.schema.name}`")
+
+    fn parse_literal(ref self) -> Result[Value, str]:
+        let t = self.advance()
+        match t.kind:
+            case TokKind.IntLit(v):
+                return Ok(Value.VInt(v))
+            case TokKind.FloatLit(v):
+                return Ok(Value.VFloat(v))
+            case TokKind.StrLit(s):
+                return Ok(Value.VStr(s))
+            case TokKind.Word(w):
+                let lw = w.lower()
+                if lw == "true":
+                    return Ok(Value.VBool(true))
+                if lw == "false":
+                    return Ok(Value.VBool(false))
+                if lw == "null":
+                    return Ok(Value.VNull)
+                return Err(f"expected literal value, got `{w}` at offset {t.pos}")
+            case _:
+                return Err(f"expected literal value at offset {t.pos}")
+
+    fn parse_cmp_op(ref self) -> Result[CmpKind, str]:
+        let t = self.advance()
+        match t.kind:
+            case TokKind.Eq:
+                return Ok(CmpKind.Eq)
+            case TokKind.Ne:
+                return Ok(CmpKind.Ne)
+            case TokKind.Lt:
+                return Ok(CmpKind.Lt)
+            case TokKind.Le:
+                return Ok(CmpKind.Le)
+            case TokKind.Gt:
+                return Ok(CmpKind.Gt)
+            case TokKind.Ge:
+                return Ok(CmpKind.Ge)
+            case _:
+                return Err(f"expected comparison operator at offset {t.pos}")
+
+    fn parse_atom_filter(ref self) -> Result[FilterExpr, str]:
+        let t = self.peek()
+        match t.kind:
+            case TokKind.LParen:
+                self.advance()
+                let inner = self.parse_or_filter()?
+                let closing = self.advance()
+                match closing.kind:
+                    case TokKind.RParen:
+                        return Ok(inner)
+                    case _:
+                        return Err(f"expected `)` at offset {closing.pos}")
+            case TokKind.Word(w):
+                let lw = w.lower()
+                if lw == "not":
+                    self.advance()
+                    let sub = self.parse_atom_filter()?
+                    return Ok(FilterExpr.Not(sub))
+                if lw == "true":
+                    self.advance()
+                    return Ok(FilterExpr.AlwaysTrue)
+                if lw == "false":
+                    self.advance()
+                    return Ok(FilterExpr.AlwaysFalse)
+                let fref = self.parse_field_ref()?
+                let next = self.peek()
+                match next.kind:
+                    case TokKind.Word(kw):
+                        let lkw = kw.lower()
+                        if lkw == "contains":
+                            self.advance()
+                            let lit = self.parse_literal()?
+                            match lit:
+                                case Value.VStr(needle):
+                                    return Ok(FilterExpr.StrContains(fref, needle))
+                                case _:
+                                    return Err("`contains` requires a string literal")
+                        if lkw == "startswith":
+                            self.advance()
+                            let lit = self.parse_literal()?
+                            match lit:
+                                case Value.VStr(pref):
+                                    return Ok(FilterExpr.StrStartsWith(fref, pref))
+                                case _:
+                                    return Err("`startswith` requires a string literal")
+                        if lkw == "between":
+                            self.advance()
+                            let lo = self.parse_literal()?
+                            let sep = self.expect_word()?
+                            if sep.lower() != "and":
+                                return Err("expected `and` inside `between`")
+                            let hi = self.parse_literal()?
+                            return Ok(FilterExpr.Between(fref, lo, hi))
+                        return Err(f"unexpected predicate keyword `{kw}` at offset {next.pos}")
+                    case _:
+                        let op = self.parse_cmp_op()?
+                        let lit = self.parse_literal()?
+                        return Ok(FilterExpr.CmpLit(fref, op, lit))
+            case _:
+                return Err(f"expected filter expression at offset {t.pos}")
+
+    fn parse_and_filter(ref self) -> Result[FilterExpr, str]:
+        var left = self.parse_atom_filter()?
+        while true:
+            match self.peek().kind:
+                case TokKind.Word(w):
+                    if w.lower() == "and":
+                        self.advance()
+                        let right = self.parse_atom_filter()?
+                        left = FilterExpr.And(left, right)
+                    else:
+                        break
+                case _:
+                    break
+        return Ok(left)
+
+    fn parse_or_filter(ref self) -> Result[FilterExpr, str]:
+        var left = self.parse_and_filter()?
+        while true:
+            match self.peek().kind:
+                case TokKind.Word(w):
+                    if w.lower() == "or":
+                        self.advance()
+                        let right = self.parse_and_filter()?
+                        left = FilterExpr.Or(left, right)
+                    else:
+                        break
+                case _:
+                    break
+        return Ok(left)
+
+    fn parse_pipeline(ref self) -> Result[PlanNode, str]:
+        let first_kw = self.expect_word()?
+        if first_kw.lower() != "scan":
+            return Err("pipeline must begin with `SCAN <source>`")
+        let src = self.expect_word()?
+        var node = PlanNode.Scan(src)
+        while true:
+            match self.peek().kind:
+                case TokKind.Pipe:
+                    self.advance()
+                    let stage = self.expect_word()?
+                    let ls = stage.lower()
+                    if ls == "filter":
+                        let pred = self.parse_or_filter()?
+                        node = PlanNode.Filter(node, pred)
+                    elif ls == "sort":
+                        var order = SortOrder.Asc
+                        match self.peek().kind:
+                            case TokKind.Word(dir):
+                                if dir.lower() == "desc":
+                                    self.advance()
+                                    order = SortOrder.Desc
+                                elif dir.lower() == "asc":
+                                    self.advance()
+                                    order = SortOrder.Asc
+                            case _:
+                                pass
+                        node = PlanNode.Sort(node, order)
+                    elif ls == "dedup":
+                        node = PlanNode.Dedup(node)
+                    elif ls == "limit":
+                        let t = self.advance()
+                        match t.kind:
+                            case TokKind.IntLit(n):
+                                if n < 0:
+                                    return Err("LIMIT must be non-negative")
+                                node = PlanNode.Limit(node, n)
+                            case _:
+                                return Err(f"LIMIT expects integer at offset {t.pos}")
+                    elif ls == "agg":
+                        let kword = self.expect_word()?
+                        let lk = kword.lower()
+                        var kind = AggKind.Count
+                        var distinct = false
+                        if lk == "count":
+                            kind = AggKind.Count
+                        elif lk == "sum":
+                            kind = AggKind.Sum
+                        elif lk == "min":
+                            kind = AggKind.Min
+                        elif lk == "max":
+                            kind = AggKind.Max
+                        elif lk == "avg":
+                            kind = AggKind.Avg
+                        elif lk == "distinct":
+                            kind = AggKind.CountDistinct
+                            distinct = true
+                        else:
+                            return Err(f"unknown aggregation kind `{kword}`")
+                        var fidx = -1
+                        match self.peek().kind:
+                            case TokKind.Word(col):
+                                self.advance()
+                                if col.lower() != "key":
+                                    match self.schema.find_col(col):
+                                        case Some(ix):
+                                            fidx = ix
+                                        case None:
+                                            return Err(f"unknown column `{col}` in AGG")
+                            case _:
+                                pass
+                        node = PlanNode.GroupAgg(node, kind, fidx, distinct)
+                    else:
+                        return Err(f"unknown pipeline stage `{stage}`")
+                case TokKind.Eof:
+                    break
+                case _:
+                    return Err(f"expected `|` or end of query at offset {self.peek().pos}")
+        return Ok(node)
+
+fn parse_query(src: str, schema: Schema) -> Result[PlanNode, str]:
+    let toks = tokenize_query(src)?
+    var p = QueryParser(toks=toks, pos=0, schema=schema)
+    return p.parse_pipeline()
+
+# ---- Plan Optimizer (predicate pushdown, redundant sort elimination, constant folding) ----
+
+fn optimize_plan(node: PlanNode) -> PlanNode:
+    match node:
+        case PlanNode.Scan(_):
+            return node
+        case PlanNode.Filter(inp, pred):
+            let opt_in = optimize_plan(inp)
+            let sp = simplify_filter(pred)
+            match sp:
+                case FilterExpr.AlwaysTrue:
+                    return opt_in
+                case _:
+                    pass
+            # Push Filter below Sort and combine consecutive Filters
+            match opt_in:
+                case PlanNode.Sort(under, ord):
+                    return PlanNode.Sort(optimize_plan(PlanNode.Filter(under, sp)), ord)
+                case PlanNode.Filter(under, p2):
+                    return PlanNode.Filter(under, simplify_filter(FilterExpr.And(p2, sp)))
+                case _:
+                    return PlanNode.Filter(opt_in, sp)
+        case PlanNode.Sort(inp, ord):
+            let opt_in = optimize_plan(inp)
+            # Collapse back-to-back sorts (outer sort wins)
+            match opt_in:
+                case PlanNode.Sort(under, _):
+                    return PlanNode.Sort(under, ord)
+                case _:
+                    return PlanNode.Sort(opt_in, ord)
+        case PlanNode.Limit(inp, n):
+            let opt_in = optimize_plan(inp)
+            match opt_in:
+                case PlanNode.Limit(under, m):
+                    return PlanNode.Limit(under, min(n, m))
+                case _:
+                    return PlanNode.Limit(opt_in, n)
+        case PlanNode.Dedup(inp):
+            return PlanNode.Dedup(optimize_plan(inp))
+        case PlanNode.GroupAgg(inp, k, fidx, td):
+            return PlanNode.GroupAgg(optimize_plan(inp), k, fidx, td)
+
+# ---- Cost Estimation & Plan Formatting ----
+
+struct CostEstimate:
+    estimated_rows: int
+    estimated_cost: int
+    shuffles: int
+
+    invariant 0 <= self.estimated_rows
+    invariant 0 <= self.estimated_cost
+    invariant 0 <= self.shuffles
+
+fn estimate_cost(node: PlanNode, base_rows: int) -> CostEstimate:
+    requires 0 <= base_rows <= 100000000
+    match node:
+        case PlanNode.Scan(_):
+            return CostEstimate(estimated_rows=base_rows, estimated_cost=base_rows, shuffles=0)
+        case PlanNode.Filter(inp, _):
+            let c = estimate_cost(inp, base_rows)
+            let rows = c.estimated_rows / 2
+            let cost = c.estimated_cost + c.estimated_rows if c.estimated_cost <= 1000000000000 - c.estimated_rows else c.estimated_cost
+            return CostEstimate(estimated_rows=rows, estimated_cost=cost, shuffles=c.shuffles)
+        case PlanNode.Sort(inp, _):
+            let c = estimate_cost(inp, base_rows)
+            let extra = c.estimated_rows * 12 if c.estimated_rows <= 100000000 else 1000000000
+            let cost = c.estimated_cost + extra if c.estimated_cost <= 1000000000000 - extra else c.estimated_cost
+            return CostEstimate(
+                estimated_rows=c.estimated_rows,
+                estimated_cost=cost,
+                shuffles=c.shuffles + 1 if c.shuffles < 1000 else c.shuffles
+            )
+        case PlanNode.GroupAgg(inp, _, _, _):
+            let c = estimate_cost(inp, base_rows)
+            let rows = max(1, c.estimated_rows / 16) if c.estimated_rows > 0 else 0
+            let extra = c.estimated_rows * 4 if c.estimated_rows <= 100000000 else 400000000
+            let cost = c.estimated_cost + extra if c.estimated_cost <= 1000000000000 - extra else c.estimated_cost
+            return CostEstimate(
+                estimated_rows=rows,
+                estimated_cost=cost,
+                shuffles=c.shuffles + 1 if c.shuffles < 1000 else c.shuffles
+            )
+        case PlanNode.Limit(inp, n):
+            let c = estimate_cost(inp, base_rows)
+            let rows = min(c.estimated_rows, n) if n >= 0 else c.estimated_rows
+            return CostEstimate(estimated_rows=rows, estimated_cost=c.estimated_cost, shuffles=c.shuffles)
+        case PlanNode.Dedup(inp):
+            let c = estimate_cost(inp, base_rows)
+            let rows = (c.estimated_rows * 3) / 4
+            let cost = c.estimated_cost + c.estimated_rows if c.estimated_cost <= 1000000000000 - c.estimated_rows else c.estimated_cost
+            return CostEstimate(estimated_rows=rows, estimated_cost=cost, shuffles=c.shuffles)
+
+fn format_plan(node: PlanNode, indent: int) -> str:
+    requires 0 <= indent <= 64
+    let pad = "  " * indent
+    match node:
+        case PlanNode.Scan(s):
+            return f"{pad}Scan({s})"
+        case PlanNode.Filter(inp, _):
+            return f"{pad}Filter\n" + format_plan(inp, min(indent + 1, 64))
+        case PlanNode.Sort(inp, ord):
+            let tag = "ASC" if ord == SortOrder.Asc else "DESC"
+            return f"{pad}Sort({tag})\n" + format_plan(inp, min(indent + 1, 64))
+        case PlanNode.GroupAgg(inp, _, fidx, _):
+            return f"{pad}GroupAgg(field={fidx})\n" + format_plan(inp, min(indent + 1, 64))
+        case PlanNode.Limit(inp, n):
+            return f"{pad}Limit({n})\n" + format_plan(inp, min(indent + 1, 64))
+        case PlanNode.Dedup(inp):
+            return f"{pad}Dedup\n" + format_plan(inp, min(indent + 1, 64))

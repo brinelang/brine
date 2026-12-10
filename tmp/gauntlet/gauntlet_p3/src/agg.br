@@ -1,0 +1,336 @@
+# Map-reduce group-by aggregation engine, associative combiners, and wire serialization.
+# Pure compute module (`effects agg: none`).
+from rules.spec import AggKind, CodecError, MAX_KEY_BYTES
+from model import Record, Value
+import codec
+
+struct AggState:
+    group: str
+    count: int
+    sum_val: float
+    min_val: float
+    max_val: float
+    has_num: bool
+    distinct_keys: [int]
+
+    invariant 0 <= self.count
+
+    fn avg(self) -> float:
+        if self.count == 0 or not self.has_num:
+            return 0.0
+        return self.sum_val / float(self.count)
+
+    fn distinct_count(self) -> int:
+        ensures result >= 0
+        return len(self.distinct_keys)
+
+    fn update(ref self, num_opt: Option[float], key_for_distinct: int, track_distinct: bool):
+        if self.count < 1000000000000:
+            self.count += 1
+        match num_opt:
+            case Some(x):
+                if not self.has_num:
+                    self.sum_val = x
+                    self.min_val = x
+                    self.max_val = x
+                    self.has_num = true
+                else:
+                    self.sum_val += x
+                    if x < self.min_val:
+                        self.min_val = x
+                    if x > self.max_val:
+                        self.max_val = x
+            case None:
+                pass
+        if track_distinct:
+            insert_distinct_bounded(ref self.distinct_keys, key_for_distinct, 1024)
+
+fn new_agg_state(group: str) -> AggState:
+    ensures result.count == 0
+    return AggState(
+        group=group,
+        count=0,
+        sum_val=0.0,
+        min_val=0.0,
+        max_val=0.0,
+        has_num=false,
+        distinct_keys=[]
+    )
+
+fn insert_distinct_bounded(ref keys: [int], k: int, cap: int):
+    requires 0 <= cap <= 4096
+    if len(keys) >= cap:
+        return
+    for x in keys:
+        if x == k:
+            return
+    keys.push(k)
+
+fn update_agg_state(ref st: AggState, num_opt: Option[float], key_for_distinct: int, track_distinct: bool):
+    st.update(num_opt, key_for_distinct, track_distinct)
+
+fn merge_agg_states(a: AggState, b: AggState) -> AggState:
+    var count = a.count
+    if b.count <= 1000000000000 - count:
+        count += b.count
+    var has_num = a.has_num or b.has_num
+    var sum_val = a.sum_val + b.sum_val
+    var min_val = a.min_val
+    var max_val = a.max_val
+    if a.has_num and b.has_num:
+        min_val = min(a.min_val, b.min_val)
+        max_val = max(a.max_val, b.max_val)
+    elif b.has_num:
+        min_val = b.min_val
+        max_val = b.max_val
+    var distinct = a.distinct_keys
+    for k in b.distinct_keys:
+        insert_distinct_bounded(ref distinct, k, 1024)
+    return AggState(
+        group=a.group,
+        count=count,
+        sum_val=sum_val,
+        min_val=min_val,
+        max_val=max_val,
+        has_num=has_num,
+        distinct_keys=distinct
+    )
+
+struct AggSpec:
+    kind: AggKind
+    field_idx: int
+    track_distinct: bool
+
+    invariant -1 <= self.field_idx < 64
+
+fn extract_numeric(rec: Record, field_idx: int) -> Option[float]:
+    if field_idx < 0:
+        return Some(float(rec.key))
+    return rec.field_at(field_idx).as_float()
+
+fn aggregate_local(recs: [Record], spec: AggSpec) -> {str: AggState}:
+    var table: {str: AggState} = {}
+    for rec in recs:
+        let g = rec.group
+        let num = extract_numeric(rec, spec.field_idx)
+        match table.get(g):
+            case Some(existing):
+                var st = existing
+                update_agg_state(ref st, num, rec.key, spec.track_distinct)
+                table[g] = st
+            case None:
+                var st = new_agg_state(g)
+                update_agg_state(ref st, num, rec.key, spec.track_distinct)
+                table[g] = st
+    return table
+
+fn merge_agg_tables(tables: [{str: AggState}]) -> {str: AggState}:
+    var merged: {str: AggState} = {}
+    for tbl in tables:
+        for g in tbl:
+            let incoming = tbl[g]
+            match merged.get(g):
+                case Some(cur):
+                    merged[g] = merge_agg_states(cur, incoming)
+                case None:
+                    merged[g] = incoming
+    return merged
+
+struct AggRow:
+    group: str
+    count: int
+    metric: float
+    min_val: float
+    max_val: float
+    distinct: int
+
+    invariant 0 <= self.count
+    invariant 0 <= self.distinct
+
+fn finalize_agg_row(st: AggState, kind: AggKind) -> AggRow:
+    var metric = 0.0
+    match kind:
+        case AggKind.Count:
+            metric = float(st.count)
+        case AggKind.Sum:
+            metric = st.sum_val
+        case AggKind.Min:
+            metric = st.min_val if st.has_num else 0.0
+        case AggKind.Max:
+            metric = st.max_val if st.has_num else 0.0
+        case AggKind.Avg:
+            metric = st.avg()
+        case AggKind.CountDistinct:
+            metric = float(st.distinct_count())
+    return AggRow(
+        group=st.group,
+        count=st.count,
+        metric=metric,
+        min_val=st.min_val,
+        max_val=st.max_val,
+        distinct=st.distinct_count()
+    )
+
+fn finalize_table(table: {str: AggState}, kind: AggKind) -> [AggRow]:
+    var keys = table.keys()
+    keys.sort()
+    var rows: [AggRow] = []
+    for k in keys:
+        rows.push(finalize_agg_row(table[k], kind))
+    return rows
+
+fn sort_agg_rows_by_metric_desc(mut rows: [AggRow]) -> [AggRow]:
+    ensures len(result) == len(rows)
+    let n = len(rows)
+    var i = 1
+    while i < n:
+        invariant 1 <= i <= n or n == 0
+        invariant len(rows) == n
+        let cur = rows[i]
+        var j = i
+        while j > 0 and (
+            rows[j - 1].metric < cur.metric
+            or (rows[j - 1].metric == cur.metric and rows[j - 1].group > cur.group)
+        ):
+            invariant 0 <= j <= i
+            invariant len(rows) == n
+            rows[j] = rows[j - 1]
+            j -= 1
+        rows[j] = cur
+        i += 1
+    return rows
+
+# ---- Wire Serialization for Distributed Combiner Exchange ----
+
+fn encode_agg_state(ref out: [u8], st: AggState) -> Result[(), CodecError]:
+    codec.append_str_lp(ref out, st.group)?
+    codec.append_varu64(ref out, u64(st.count))
+    out.push(u8(1) if st.has_num else u8(0))
+    codec.append_f64_le(ref out, st.sum_val)
+    codec.append_f64_le(ref out, st.min_val)
+    codec.append_f64_le(ref out, st.max_val)
+    codec.append_varu64(ref out, u64(len(st.distinct_keys)))
+    for k in st.distinct_keys:
+        codec.append_vari64(ref out, k)
+    return Ok(())
+
+struct DecodedAggState:
+    state: AggState
+    next_offset: int
+
+    invariant 0 <= self.next_offset
+
+fn decode_agg_state(buf: [u8], off: int) -> Result[DecodedAggState, CodecError]:
+    let gr = codec.decode_str_lp(buf, off, MAX_KEY_BYTES)?
+    let cr = codec.decode_varu64(buf, gr.next_offset)?
+    if cr.value > u64(1000000000000):
+        return Err(CodecError.LengthLimitExceeded)
+    var pos = cr.next_offset
+    if pos >= len(buf):
+        return Err(CodecError.TruncatedInput)
+    let hn = buf[pos]
+    if hn > u8(1):
+        return Err(CodecError.InvalidTag)
+    pos += 1
+    let sum_v = codec.read_f64_le(buf, pos)?
+    pos += 8
+    let min_v = codec.read_f64_le(buf, pos)?
+    pos += 8
+    let max_v = codec.read_f64_le(buf, pos)?
+    pos += 8
+    let dr = codec.decode_varu64(buf, pos)?
+    if dr.value > u64(4096):
+        return Err(CodecError.LengthLimitExceeded)
+    let nd = int(dr.value)
+    pos = dr.next_offset
+    var dkeys: [int] = []
+    for _ in 0..nd:
+        invariant pos >= 0
+        let kr = codec.decode_vari64(buf, pos)?
+        dkeys.push(kr.value)
+        pos = kr.next_offset
+    let st = AggState(
+        group=gr.text,
+        count=int(cr.value),
+        sum_val=sum_v,
+        min_val=min_v,
+        max_val=max_v,
+        has_num=hn == u8(1),
+        distinct_keys=dkeys
+    )
+    return Ok(DecodedAggState(state=st, next_offset=pos))
+
+fn encode_agg_table(table: {str: AggState}) -> Result[[u8], CodecError]:
+    var keys = table.keys()
+    keys.sort()
+    var out: [u8] = []
+    codec.append_varu64(ref out, u64(len(keys)))
+    for k in keys:
+        encode_agg_state(ref out, table[k])?
+    return Ok(out)
+
+fn decode_agg_table(buf: [u8]) -> Result[{str: AggState}, CodecError]:
+    var table: {str: AggState} = {}
+    if len(buf) == 0:
+        return Ok(table)
+    let nr = codec.decode_varu64(buf, 0)?
+    if nr.value > u64(100000):
+        return Err(CodecError.LengthLimitExceeded)
+    let n = int(nr.value)
+    var pos = nr.next_offset
+    for _ in 0..n:
+        let ds = decode_agg_state(buf, pos)?
+        table[ds.state.group] = ds.state
+        pos = ds.next_offset
+    if pos != len(buf):
+        return Err(CodecError.TrailingGarbage)
+    return Ok(table)
+
+# ---- Rolling Window & Summary Statistics ----
+
+struct SummaryStats:
+    count: int
+    total: float
+    mean: float
+    variance: float
+    min_val: float
+    max_val: float
+
+    invariant 0 <= self.count
+
+fn compute_summary_stats(xs: [float]) -> SummaryStats:
+    let n = len(xs)
+    if n == 0:
+        return SummaryStats(count=0, total=0.0, mean=0.0, variance=0.0, min_val=0.0, max_val=0.0)
+    let total = par sum(xs[i] for i in 0..n)
+    let lo = par min(xs[i] for i in 0..n)
+    let hi = par max(xs[i] for i in 0..n)
+    let mean = total / float(n)
+    let sq_diff = par sum((xs[i] - mean) * (xs[i] - mean) for i in 0..n)
+    let variance = sq_diff / float(n)
+    return SummaryStats(
+        count=n,
+        total=total,
+        mean=mean,
+        variance=variance,
+        min_val=lo,
+        max_val=hi
+    )
+
+fn rolling_mean(xs: [float], window: int) -> [float]:
+    requires 1 <= window <= 1024
+    ensures len(result) == len(xs)
+    let n = len(xs)
+    var out = [0.0] * n
+    if n == 0:
+        return out
+    var acc = 0.0
+    for i in 0..n:
+        invariant len(out) == n
+        acc += xs[i]
+        if i >= window:
+            acc -= xs[i - window]
+            out[i] = acc / float(window)
+        else:
+            out[i] = acc / float(i + 1)
+    return out

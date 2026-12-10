@@ -1,0 +1,390 @@
+# Crash-safe binary shard storage, atomic temp-rename commit, manifest tracking, and recovery.
+from rules.spec import SHARD_VERSION, SHARD_HEADER_LEN, FLAG_SORTED, FLAG_CHECKSUMMED
+from rules.spec import CodecError, ShardHeader, ShardFooter, SortOrder, PlanConfig
+from rules.spec import KeyBounds, empty_key_bounds, merge_key_bounds
+from model import Record, encode_record_batch, decode_record_batch
+import codec
+import sorter
+
+struct ShardMeta:
+    path: str
+    shard_id: int
+    partition_id: int
+    total_records: int
+    total_blocks: int
+    min_key: int
+    max_key: int
+    byte_size: int
+
+    invariant 0 <= self.shard_id
+    invariant 0 <= self.partition_id < 1024
+    invariant 0 <= self.total_records
+    invariant 0 <= self.total_blocks
+    invariant 0 <= self.byte_size
+
+struct RecoveryReport:
+    valid_blocks: int
+    corrupt_blocks: int
+    recovered_records: int
+    truncated_tail: bool
+    notes: [str]
+
+    invariant 0 <= self.valid_blocks
+    invariant 0 <= self.corrupt_blocks
+    invariant 0 <= self.recovered_records
+
+fn map_codec_err[T](r: Result[T, CodecError], ctx: str) -> Result[T, str]:
+    match r:
+        case Ok(v):
+            return Ok(v)
+        case Err(e):
+            return Err(ctx + ": " + codec.codec_error_name(e))
+
+fn parse_int_field(s: str, name: str) -> Result[int, str]:
+    match s.to_int():
+        case Some(v):
+            return Ok(v)
+        case None:
+            return Err(f"bad {name}: `{s}`")
+
+fn build_shard_bytes(
+    recs: [Record],
+    shard_id: int,
+    partition_id: int,
+    sorted: bool,
+    cfg: PlanConfig
+) -> Result[([u8], ShardMeta), str]:
+    requires 0 <= shard_id
+    requires 0 <= partition_id < 1024
+    var out: [u8] = []
+    var flags = FLAG_CHECKSUMMED
+    if sorted:
+        flags = flags | FLAG_SORTED
+    let hdr = ShardHeader(
+        version=SHARD_VERSION,
+        flags=flags,
+        shard_id=shard_id,
+        partition_id=partition_id,
+        block_count=0
+    )
+    out.extend(codec.encode_shard_header(hdr))
+
+    let n = len(recs)
+    let block_lim = min(cfg.max_block_records, 65535)
+    var blocks = 0
+    var pos = 0
+    var bounds = empty_key_bounds()
+
+    while pos < n:
+        invariant 0 <= pos <= n
+        invariant 0 <= blocks
+        invariant pos == 0 or bounds.has_keys
+        let end = min(pos + block_lim, n)
+        let batch = recs[pos:end]
+        for i in pos..end:
+            invariant i == pos or bounds.has_keys
+            let k = recs[i].key
+            if not bounds.has_keys:
+                bounds = KeyBounds(has_keys=true, min_key=k, max_key=k, count=1)
+            else:
+                let lo = min(bounds.min_key, k)
+                let hi = max(bounds.max_key, k)
+                let cnt = bounds.count + 1 if bounds.count < 1000000000 else bounds.count
+                bounds = KeyBounds(has_keys=true, min_key=lo, max_key=hi, count=cnt)
+        let raw = map_codec_err(encode_record_batch(batch), "encode batch failed")?
+        let frame = map_codec_err(
+            codec.encode_block_frame(raw, end - pos, sorted, cfg.compress_blocks),
+            "encode block frame failed"
+        )?
+        out.extend(frame)
+        if blocks < 2147483647:
+            blocks += 1
+        pos = end
+
+    let ft = ShardFooter(
+        total_records=n,
+        total_blocks=blocks,
+        min_key=bounds.min_key,
+        max_key=bounds.max_key,
+        footer_crc=u32(0)
+    )
+    let ft_bytes = map_codec_err(codec.encode_shard_footer(ft), "encode footer failed")?
+    out.extend(ft_bytes)
+
+    let meta = ShardMeta(
+        path="",
+        shard_id=shard_id,
+        partition_id=partition_id,
+        total_records=n,
+        total_blocks=blocks,
+        min_key=bounds.min_key,
+        max_key=bounds.max_key,
+        byte_size=len(out)
+    )
+    return Ok((out, meta))
+
+fn write_shard_atomic(
+    dir: str,
+    shard_id: int,
+    partition_id: int,
+    recs: [Record],
+    sorted: bool,
+    cfg: PlanConfig
+) -> Result[ShardMeta, str]:
+    requires 0 <= shard_id
+    requires 0 <= partition_id < 1024
+    os.make_dir(dir)?
+    let (bytes, meta0) = build_shard_bytes(recs, shard_id, partition_id, sorted, cfg)?
+    let final_path = f"{dir}/shard_{partition_id:04}_{shard_id:06}.brst"
+    let tmp_path = f"{final_path}.tmp"
+    os.write_bytes(tmp_path, bytes)?
+    os.rename(tmp_path, final_path)?
+    let meta = ShardMeta(
+        path=final_path,
+        shard_id=meta0.shard_id,
+        partition_id=meta0.partition_id,
+        total_records=meta0.total_records,
+        total_blocks=meta0.total_blocks,
+        min_key=meta0.min_key,
+        max_key=meta0.max_key,
+        byte_size=meta0.byte_size
+    )
+    return Ok(meta)
+
+fn read_shard_strict(path: str) -> Result[([Record], ShardMeta), str]:
+    let buf = os.read_bytes(path)?
+    let (hdr, ft) = map_codec_err(
+        codec.verify_shard_envelope(buf),
+        f"{path}: envelope verification failed"
+    )?
+    if len(buf) < SHARD_HEADER_LEN + codec.SHARD_FOOTER_WIRE_LEN:
+        return Err(f"{path}: truncated shard")
+    let footer_off = len(buf) - codec.SHARD_FOOTER_WIRE_LEN
+    var off = SHARD_HEADER_LEN
+    var out: [Record] = []
+    var blk_count = 0
+    while off < footer_off:
+        invariant SHARD_HEADER_LEN <= off <= footer_off
+        let blk = map_codec_err(
+            codec.decode_block_frame(buf, off),
+            f"{path}: block {blk_count} failed"
+        )?
+        let batch = map_codec_err(
+            decode_record_batch(blk.payload),
+            f"{path}: block {blk_count} decode failed"
+        )?
+        if len(batch) != blk.header.record_count:
+            return Err(f"{path}: block {blk_count} record count mismatch")
+        out.extend(batch)
+        if blk.header.next_offset <= off or blk.header.next_offset > footer_off:
+            return Err(f"{path}: invalid block advance")
+        off = blk.header.next_offset
+        blk_count += 1
+    if len(out) != ft.total_records:
+        return Err(f"{path}: footer record count mismatch ({len(out)} vs {ft.total_records})")
+    let meta = ShardMeta(
+        path=path,
+        shard_id=hdr.shard_id,
+        partition_id=hdr.partition_id,
+        total_records=ft.total_records,
+        total_blocks=ft.total_blocks,
+        min_key=ft.min_key,
+        max_key=ft.max_key,
+        byte_size=len(buf)
+    )
+    return Ok((out, meta))
+
+# Crash-tolerant recovery reader: salvage every intact block before a torn tail.
+fn recover_shard_bytes(buf: [u8]) -> Result[([Record], RecoveryReport), str]:
+    if len(buf) < SHARD_HEADER_LEN:
+        return Err("buffer shorter than shard header; unrecoverable")
+    match codec.decode_shard_header(buf, 0):
+        case Ok(_):
+            pass
+        case Err(e):
+            return Err("corrupt shard header: " + codec.codec_error_name(e))
+    var end_limit = len(buf)
+    var has_footer = false
+    if len(buf) >= SHARD_HEADER_LEN + codec.SHARD_FOOTER_WIRE_LEN:
+        let foff = len(buf) - codec.SHARD_FOOTER_WIRE_LEN
+        match codec.decode_shard_footer(buf, foff):
+            case Ok(_):
+                end_limit = foff
+                has_footer = true
+            case Err(_):
+                pass
+    var off = SHARD_HEADER_LEN
+    var out: [Record] = []
+    var valid = 0
+    var corrupt = 0
+    var truncated = not has_footer
+    var notes: [str] = []
+    while off < end_limit:
+        invariant SHARD_HEADER_LEN <= off <= end_limit
+        invariant 0 <= valid and 0 <= corrupt
+        match codec.decode_block_frame(buf, off):
+            case Ok(blk):
+                if blk.header.next_offset <= off or blk.header.next_offset > end_limit:
+                    corrupt += 1
+                    truncated = true
+                    notes.push(f"block at offset {off} exceeds stream bounds; stopping recovery")
+                    break
+                match decode_record_batch(blk.payload):
+                    case Ok(rs):
+                        out.extend(rs)
+                        valid += 1
+                    case Err(e):
+                        corrupt += 1
+                        notes.push(
+                            f"block at offset {off} payload decode error: "
+                            + codec.codec_error_name(e)
+                        )
+                off = blk.header.next_offset
+            case Err(e):
+                corrupt += 1
+                truncated = true
+                notes.push(
+                    f"block at offset {off} framing error: "
+                    + codec.codec_error_name(e)
+                    + "; truncating tail"
+                )
+                break
+    let rep = RecoveryReport(
+        valid_blocks=valid,
+        corrupt_blocks=corrupt,
+        recovered_records=len(out),
+        truncated_tail=truncated,
+        notes=notes
+    )
+    return Ok((out, rep))
+
+# ---- Manifest Persistence (line-oriented checksummed text manifest) ----
+
+struct Manifest:
+    generation: int
+    shards: [ShardMeta]
+
+    invariant 0 <= self.generation
+
+fn serialize_manifest(m: Manifest) -> str:
+    var lines: [str] = []
+    lines.push(f"BRST_MANIFEST v1 gen={m.generation} count={len(m.shards)}")
+    for s in m.shards:
+        lines.push(
+            f"SHARD\t{s.shard_id}\t{s.partition_id}\t{s.total_records}\t{s.total_blocks}\t{s.min_key}\t{s.max_key}\t{s.byte_size}\t{s.path}"
+        )
+    let body = "\n".join(lines) + "\n"
+    let crc = codec.crc32c(body.bytes())
+    return body + f"CRC32C {crc:08x}\n"
+
+fn parse_u32_hex(s: str) -> Option[u32]:
+    if len(s) == 0 or len(s) > 8:
+        return None
+    var acc: u32 = 0
+    let bs = s.bytes()
+    for b in bs:
+        var d: u32 = 0
+        if b >= u8(48) and b <= u8(57):
+            d = u32(b - u8(48))
+        elif b >= u8(97) and b <= u8(102):
+            d = u32(b - u8(97) + u8(10))
+        elif b >= u8(65) and b <= u8(70):
+            d = u32(b - u8(65) + u8(10))
+        else:
+            return None
+        acc = (acc << 4) | d
+    return Some(acc)
+
+fn parse_manifest(text: str) -> Result[Manifest, str]:
+    let lines = text.lines()
+    if len(lines) < 2:
+        return Err("manifest too short")
+    let last = lines[len(lines) - 1].strip()
+    if not last.starts_with("CRC32C "):
+        return Err("manifest missing CRC32C trailer")
+    let hex = last[7:].strip()
+    var expected_crc: u32 = 0
+    match parse_u32_hex(hex):
+        case Some(v):
+            expected_crc = v
+        case None:
+            return Err("manifest has invalid CRC32C hex")
+    let body = "\n".join(lines[:len(lines) - 1]) + "\n"
+    let actual_crc = codec.crc32c(body.bytes())
+    if actual_crc != expected_crc:
+        return Err("manifest checksum mismatch")
+    let hdr_parts = lines[0].split()
+    if len(hdr_parts) < 4 or hdr_parts[0] != "BRST_MANIFEST" or hdr_parts[1] != "v1":
+        return Err("manifest bad header")
+    if not hdr_parts[2].starts_with("gen="):
+        return Err("manifest missing gen")
+    let gen = parse_int_field(hdr_parts[2][4:], "gen")?
+    if gen < 0:
+        return Err("manifest negative gen")
+    var shards: [ShardMeta] = []
+    for i in 1..(len(lines) - 1):
+        let parts = lines[i].split("\t")
+        if len(parts) != 9 or parts[0] != "SHARD":
+            return Err(f"manifest malformed shard entry at line {i + 1}")
+        let sid = parse_int_field(parts[1], "shard_id")?
+        let pid = parse_int_field(parts[2], "partition_id")?
+        let trec = parse_int_field(parts[3], "total_records")?
+        let tblk = parse_int_field(parts[4], "total_blocks")?
+        let mn = parse_int_field(parts[5], "min_key")?
+        let mx = parse_int_field(parts[6], "max_key")?
+        let bsz = parse_int_field(parts[7], "byte_size")?
+        if sid < 0 or pid < 0 or pid >= 1024 or trec < 0 or tblk < 0 or bsz < 0:
+            return Err("manifest out-of-range shard metadata")
+        shards.push(
+            ShardMeta(
+                path=parts[8],
+                shard_id=sid,
+                partition_id=pid,
+                total_records=trec,
+                total_blocks=tblk,
+                min_key=mn,
+                max_key=mx,
+                byte_size=bsz
+            )
+        )
+    return Ok(Manifest(generation=gen, shards=shards))
+
+fn write_manifest_atomic(dir: str, m: Manifest) -> Result[str, str]:
+    os.make_dir(dir)?
+    let path = f"{dir}/MANIFEST"
+    let tmp = f"{path}.tmp"
+    let text = serialize_manifest(m)
+    os.write_bytes(tmp, text.bytes())?
+    os.rename(tmp, path)?
+    return Ok(path)
+
+fn load_manifest(dir: str) -> Result[Manifest, str]:
+    let path = f"{dir}/MANIFEST"
+    let text = read_file(path)?
+    return parse_manifest(text)
+
+# Compact multiple sorted shards for one partition into a single merged shard.
+fn compact_partition_shards(
+    dir: str,
+    shard_paths: [str],
+    out_shard_id: int,
+    partition_id: int,
+    order: SortOrder,
+    cfg: PlanConfig
+) -> Result[ShardMeta, str]:
+    requires 0 <= out_shard_id
+    requires 0 <= partition_id < 1024
+    var runs: [[Record]] = []
+    for p in shard_paths:
+        let (recs, _) = read_shard_strict(p)?
+        runs.push(recs)
+    let merged = sorter.kway_merge(runs, order)
+    return write_shard_atomic(dir, out_shard_id, partition_id, merged, true, cfg)
+
+fn list_shard_files(dir: str) -> Result[[str], str]:
+    let names = os.list_dir(dir)?
+    var out: [str] = []
+    for nm in names:
+        if nm.ends_with(".brst"):
+            out.push(f"{dir}/{nm}")
+    return Ok(out)

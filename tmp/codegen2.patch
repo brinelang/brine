@@ -1,0 +1,151 @@
+diff --git a/compiler/x64.br b/compiler/x64.br
+index ebfe777..1b46adc 100644
+--- a/compiler/x64.br
++++ b/compiler/x64.br
+@@ -2260,6 +2260,8 @@ struct X:
+             let n = self.bit_rmw(i)
+             if n > 0:
+                 return i + n
++            if self.load_op(i):
++                return i + 2
+         if x.op == Op.Shr:
+             let n = self.bit_test(i)
+             if n > 0:
+@@ -2452,6 +2454,11 @@ struct X:
+ 
+     fn int_bin(ref self, x: Inst):
+         let k = self.vk[x.d]
++        if x.op == Op.Add and self.lea_add(x, k):
++            return
++        if x.op == Op.Mul and self.reg[x.d] >= 0:
++            self.mul_reg(x, k)
++            return
+         match x.op:
+             case Op.Add | Op.Sub | Op.And | Op.Or | Op.Xor:
+                 # b just computed (in the cache register) goes first when the
+@@ -2531,6 +2538,57 @@ struct X:
+                     return
+         self.st(RAX, x.d)
+ 
++    # d = a + b with lea when d has a register and a another: no copy of a
++    # first. Only for 64-bit kinds, which need no sign or zero extension.
++    fn lea_add(ref self, x: Inst, k: K) -> bool:
++        let rd = self.reg[x.d]
++        if rd < 0 or (k != K.I64 and k != K.U64 and k != K.Ptr):
++            return false
++        var a = x.a
++        var b = x.b
++        if self.imm(a) and not self.imm(b):
++            a = x.b
++            b = x.a
++        if self.fold[a] != F_NONE or self.reg[a] < 0 or self.reg[a] == rd:
++            return false
++        if self.imm(b):
++            self.lea(rd, mreg(self.reg[a], self.fval[b]))
++            return true
++        if self.fold[b] == F_NONE and self.reg[b] >= 0 and self.reg[b] != rd:
++            self.lea(rd, Mem(base=self.reg[a], index=self.reg[b], scale=1, disp=0, sym=-1))
++            return true
++        return false
++
++    # d = a * b in d's register (b may share it: d = d * a then)
++    fn mul_reg(ref self, x: Inst, k: K):
++        let rd = self.reg[x.d]
++        var a = x.a
++        var b = x.b
++        if self.imm(a) and not self.imm(b):
++            a = x.b
++            b = x.a
++        if self.imm(b):
++            # imul rd, a, imm32
++            if self.inmem(a):
++                self.rm(0, 1, 105, rd, self.vm(a), 4)
++            else:
++                let s = self.use(RAX, a)
++                self.rr(0, 1, 105, rd, s)
++            self.b32(self.fval[b])
++        else:
++            if self.fold[b] == F_NONE and self.reg[b] == rd:
++                let t = a
++                a = b
++                b = t
++            # rd = a, then imul rd, b
++            self.ld(rd, a)
++            if self.inmem(b):
++                self.rm(0, 1, 4015, rd, self.vm(b), 0)
++            else:
++                let s = self.use(RCX, b)
++                self.rr(0, 1, 4015, rd, s)
++        self.norm(rd, k)
++
+     # rax = a * b (low 64 bits)
+     fn mul_rax(ref self, a: int, b: int):
+         if self.imm(b):
+@@ -2548,6 +2606,33 @@ struct X:
+             let s = self.use(RCX, b)
+             self.rr(0, 1, 4015, RAX, s)
+ 
++    # A float load read only by the + - * / right after it, as its second
++    # operand: that reads the memory itself (mulsd xmm, [m]).
++    fn load_op(ref self, i: int) -> bool:
++        let x = self.code[i]
++        let k = self.vk[x.d]
++        if i + 1 >= len(self.code) or not k.is_float() or self.nuse[x.d] != 1:
++            return false
++        let y = self.code[i + 1]
++        if not (y.op == Op.Add or y.op == Op.Sub or y.op == Op.Mul or y.op == Op.Div):
++            return false
++        if y.b != x.d or y.a == x.d or y.d == x.d or self.vk[y.d] != k or self.dead[i + 1]:
++            return false
++        let fl = fl_of(k)
++        var op = 88
++        if y.op == Op.Sub:
++            op = 92
++        elif y.op == Op.Mul:
++            op = 89
++        elif y.op == Op.Div:
++            op = 94
++        let r = self.freg[y.d] if self.freg[y.d] >= 0 else 0
++        self.fld(fl, r, y.a)
++        let m = self.addr(x.a, x.n, R10)
++        self.rm(242 if fl == 1 else 243, 0, 3840 + op, r, m, 0)
++        self.fst(fl, y.d, r)
++        return true
++
+     fn float_bin(ref self, x: Inst):
+         let k = self.vk[x.d]
+         let fl = fl_of(k)
+@@ -3300,9 +3385,9 @@ struct X:
+             return
+         if kd.is_float():
+             let pfx = 242 if kd == K.F64 else 243
+-            self.xzero(0)
+             if ks == K.U64 or ks == K.Ptr:
+                 # u64 to float: halve (keeping the low bit) when the top bit is set
++                self.xzero(0)
+                 self.ld(RAX, x.a)
+                 self.rr(0, 1, 133, RAX, RAX)
+                 let big = self.j8(CC_S)
+@@ -3317,12 +3402,17 @@ struct X:
+                 self.rr(pfx, 1, 3882, 0, RCX)
+                 self.rr(pfx, 0, 3928, 0, 0)
+                 self.here8(done)
+-            elif self.inmem(x.a):
+-                self.rm(pfx, 1, 3882, 0, self.vm(x.a), 0)
++                self.fst(fl_of(kd), x.d, 0)
++                return
++            # straight into d's register
++            let r = self.freg[x.d] if self.freg[x.d] >= 0 else 0
++            self.xzero(r)
++            if self.inmem(x.a):
++                self.rm(pfx, 1, 3882, r, self.vm(x.a), 0)
+             else:
+-                self.ld(RAX, x.a)
+-                self.rr(pfx, 1, 3882, 0, RAX)
+-            self.fst(fl_of(kd), x.d, 0)
++                let s = self.use(RAX, x.a)
++                self.rr(pfx, 1, 3882, r, s)
++            self.fst(fl_of(kd), x.d, r)
+             return
+         if ks.is_float():
+             let pfx = 242 if ks == K.F64 else 243

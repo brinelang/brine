@@ -85,13 +85,21 @@ Two kinds of obligations:
 * **Explicit** obligations are written by the programmer and **must be proven at
   compile time** or the program does not compile:
   * `requires` — precondition; proven at *every call site*.
-  * `ensures` — postcondition; proven at *every return*. `result` names the return value.
+  * `ensures` — postcondition; proven at *every return*. `result` names the return value;
+    `old(expr)` refers to parameter values (including `ref self`) at function entry.
   * `invariant` — loop invariant; proven on entry and preserved by every iteration.
     In a struct, a fact about `self` that every value of the type keeps: proven where
     a value is built and where a `ref self` method returns or uses `self` whole, and
     assumed everywhere else. Only the struct's methods change its fields (E0406), and
     values can't alias, so nothing else can break it in between ("parse, don't
     validate": check input once when building the value, and the fact travels with it).
+  * `decreases e1, e2, ...` — termination measure on `while` loops and recursive (or
+    mutually recursive) functions: every expression must be `>= 0` and strictly decrease
+    lexicographically on every back-edge or recursive call (`E0614`).
+  * `forall x in iter: body` and `exists x in iter: body` — bounded quantifiers over
+    ranges and arrays, supported in contracts, `prove`, `RULES.br`, and runtime `assert`s.
+    The prover tracks array content through element writes, pushes, `[v] * n`, `.sort()`,
+    and integer `[...]` / `par [...]` comprehensions.
   * `prove e` — an inline claim.
 * **Implicit** obligations come from the language's own safety rules: array bounds,
   division by zero, integer overflow (also of `x += y`, `-x` and `abs`), shift amounts,
@@ -140,11 +148,12 @@ Right and wrong are what it says; the agent's job is code that keeps it.
   effects it can have (`files`, `console`, `processes`, `clock`, `environment`,
   `network`, `world`, `extern`, or `none`).
 * `proven m.f` makes `f` (and everything it calls) part of what the rules cover.
-* **Covered code can't stop the program.** A rule proves what holds when its code
-  returns; an `assert` or `unwrap()` there would let a proof pass by stopping the
-  program instead. So everything a rule reaches must have every runtime check
-  proven away (E0607) and can't reach `panic`, `exit` or a stopping prelude call
-  (E0611), unless the prover shows that line can't be reached.
+* **Covered code can't stop the program or loop forever.** A rule proves what
+  holds when its code runs; an `assert`, `unwrap()`, or infinite loop there
+  would let a proof pass vacuously. So everything a rule reaches must have
+  every runtime check proven away (E0607), can't reach `panic`, `exit` or a
+  stopping prelude call (E0611), and every `while` loop and recursive cycle must
+  be proven to terminate (E0614), unless the prover shows that line can't be reached.
 * **Approval.** `brine rules approve` writes RULES.lock: a hash (of the tokens, so
   comments and layout don't count) of each rule, of RULES.br's other definitions,
   and of each file in `rules/`, where definitions that decide what's right live.
@@ -152,8 +161,21 @@ Right and wrong are what it says; the agent's job is code that keeps it.
   (W0003). The lock is what a CODEOWNERS entry protects; agents never run approve.
   Any change counts, even one that makes a rule stronger: deciding that a change
   only strengthens a rule needs spec-diff over whole rule bodies (planned).
-* What it can't promise: termination (a rule holds whenever its code returns),
-  memory and stack exhaustion, and `extern fn` C code, which is trusted.
+* **Embeddable verified cores (`export fn` + `brine build --lib`).** A verified
+  brine module doesn't require rewriting a host application: `export fn` marks
+  functions to expose through a flat C11 ABI (`<name>.h`) and zero-dependency
+  typed Python 3 bindings (`<name>.py`), supporting scalars, strings, flat
+  structs (with C11 `_Static_assert` layout verification and Python
+  `ctypes.Structure` classes), flat arrays, and `Result[T, str]`. Every struct
+  `invariant` and `requires` clause (including pure predicates and `forall`) is
+  enforced automatically at the untrusted FFI boundary, input arrays use
+  zero-copy CoW views, returned arrays use zero-copy `BrineArray` buffers (PEP
+  688 `__buffer__` + `__array_interface__`), and panics are isolated via
+  thread-local `setjmp`/`longjmp` so they can never crash the host process.
+* What it can't promise: memory and stack exhaustion, arbitrary nonlinear or
+  floating-point rounding/algebraic identities (the prover tracks sound IEEE-754
+  finiteness, NaN-freedom, and sign, not rounding error bounds), and `extern fn`
+  C code, which is trusted.
 
 **[DECISION]** New rules only warn (W0003), even with no lock yet, so a project
 builds while its owner is still writing rules. Approval protects what was agreed,
@@ -434,7 +456,8 @@ Global flags: `--json` (machine-readable diagnostics, one JSON object per line),
 | `E0611` | code a rule covers can stop the program (`panic`, `exit`, `unwrap()`) |
 | `E0612` | code a rule covers has an effect the rule doesn't allow |
 | `E0613` | an approved rule or rules file changed since it was approved |
-| `E07xx` | driver: missing module, no C compiler, no `main`, C compile/link failures |
+| `E0614` | termination could not be proven (`decreases` negative, non-decreasing, or missing in `RULES.br`-covered code) |
+| `E07xx` | driver: missing module, no C compiler, no `main`, C compile/link failures, invalid `export fn` (`E0708`) |
 
 Proof failures list the facts the prover knew at that point and the exact goal,
 so the fix (a stronger `requires`, an `invariant`, or an `assert`) is usually obvious.
@@ -460,10 +483,10 @@ lot to do before then. The order below is a plan, not a promise.
 parallel translation units with per-unit caching.
 
 **Backends:** Mach-O objects, so macOS on Apple silicon gets native dev builds; CodeView debug info (for Visual Studio/WinDbg);
-register allocation and optimization passes on the IR; a built-in linker and a
-prebuilt runtime, so builds don't need a C toolchain at all; SIMD, MSVC support for
-the C backend. GPUs (§2.3): arrays kept on the device between constructs, `par(...)`
-forks and nested constructs.
+a built-in linker and a prebuilt runtime, so builds don't need a C toolchain at all; MSVC support for
+the C backend. GPUs (§2.3): persistent LRU device residency across `par` constructs is done (CUDA and Metal, CoW-evicted on CPU write); next: `par(...)` forks and nested constructs.
+
+**Embeddable verified libraries (done):** `export fn` + `brine build --lib` emits self-contained shared libraries (`.dll`/`.so`/`.dylib`), C11 headers (`.h`), and zero-dependency typed Python 3 bindings (`.py`) with flat structs, automatic runtime struct `invariant` and `requires` guards, zero-copy CoW input views, zero-copy `BrineArray` buffer-protocol returns, and isolated panic capture.
 
 **WebAssembly:** `--target wasm` and `web` compile the generated C with wasi-sdk
 (wasm32-wasip1); the runtime keeps its 64-bit memory layout, with pointers in
@@ -479,19 +502,11 @@ CPU's. NVIDIA and lavapipe (Mesa's CPU Vulkan) can test most of it, but not each
 vendor's own shader compiler, so it waits for real devices. Intel Macs' AMD and Intel
 GPUs are part of it: Metal is used only on Apple GPUs for now.
 
-**Proofs:** generic bodies checked once against constraints (rather than per
-instance), invariants on generic structs, ranged integer types (`int in 0..=200`) and
-distinct types, quantifiers in specs (`forall i in 0..n: a[i] >= 0`), array-content
-reasoning, nonlinear facts (`i * j`), running a failed proof's values through the code
-to tell a bug from a missing fact.
+**Proofs:** pure user functions and predicates in specs (unfolded or via contract + congruence, with transitive purity checked via `E0606`), sound IEEE-754 float finiteness/NaN/sign tracking (`is_finite()`, `is_nan()`, `is_inf()`, `sqrt`, `abs`, `min`/`max`, arithmetic, intervals, `par [...]`), `forall`/`exists` quantifiers, array-content reasoning (writes, pushes, repeats, `.sort()`, `par [...]`), `old(x)` in `ensures`, and total termination proofs (`decreases`, automatic in `RULES.br` via `E0614`) are done. Next: generic bodies checked once against constraints (rather than per instance), invariants on generic structs, ranged integer types (`int in 0..=200`) and distinct types, nonlinear facts (`i * j`), running a failed proof's values through the code to tell a bug from a missing fact.
 
-**Rules:** pure function calls in `prove` lines and specs (with the function's
-`ensures` as its meaning), `old(x)`, `forall` over arrays, termination proofs (so a
-rule also says the code returns), classifying rule changes as stronger or weaker
-so only weaker ones need approval, rules about `world` protocols and traces.
+**Rules:** pure function calls and predicates in specs and `RULES.br` are done; next: classifying rule changes as stronger or weaker so only weaker ones need approval, rules about `world` protocols and traces.
 
-**Tools:** LSP server, `brine fix` (apply machine fixes), package manager
-(`brine add`), `brine launch --hosts`.
+**Tools:** zero-dependency Language Server (`brine lsp` over stdio JSON-RPC: live diagnostics with counterexamples, hover, go-to-definition, formatting, quick-fix code actions, document symbols) is done; next: `brine fix` (apply machine fixes), package manager (`brine add`), `brine launch --hosts`.
 
 **1.0:** stable language + ABI.
 

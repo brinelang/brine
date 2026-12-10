@@ -1,0 +1,250 @@
+# Multi-rank distributed TeraSort and Map-Reduce execution engine using `world`.
+# Deadlock-free by construction (`compiler/uniform.br` checks every collective).
+from rules.spec import SortOrder, AggKind, PlanConfig, KeyBounds, empty_key_bounds
+from model import Record, Value, FilterExpr, eval_filter, encode_record_batch, decode_record_batch
+import codec
+import partition
+import sorter
+import agg
+
+struct DistributedSortResult:
+    local_sorted: [Record]
+    global_count: int
+    global_sorted_ok: bool
+    splitters: [int]
+    skew_percent: int
+
+    invariant 0 <= self.global_count
+    invariant 0 <= self.skew_percent
+
+# Full distributed TeraSort across all `world` ranks:
+# 1. Local parallel sort
+# 2. Regular sample keys -> `world.gather_all` -> identical splitter selection on every rank
+# 3. Partition records by splitter range & serialize each bucket
+# 4. `world.exchange` serialized buckets all-to-all
+# 5. Deserialize incoming runs & k-way merge
+# 6. Verify global sortedness across rank boundaries using `world.shift` + `world.all`
+fn distributed_terasort(
+    local_recs: [Record],
+    order: SortOrder,
+    sample_stride: int
+) -> Result[DistributedSortResult, str]:
+    requires 1 <= sample_stride <= 1024
+    let n_ranks = world.size()
+    let rank = world.rank()
+
+    # Step 1: local sort (parallelized across local threads)
+    let locally_sorted = sorter.parallel_sort_records(local_recs, order, 4)
+
+    # Step 2: gather regular key samples from every rank (uniform collective!)
+    let local_keys = [r.key for r in locally_sorted]
+    let local_samples = partition.sample_sorted_keys(local_keys, sample_stride, 128)
+    let all_samples_nested = world.gather_all(local_samples)
+    var flat_samples: [int] = []
+    for s in all_samples_nested:
+        flat_samples.extend(s)
+
+    let capped_ranks = min(n_ranks, 1024)
+    let part = partition.select_splitters(flat_samples, capped_ranks)
+
+    # Step 3: bucket records by destination rank
+    var buckets: [[Record]] = [[] for _ in 0..n_ranks]
+    for r in locally_sorted:
+        let dst = part.route_order(r.key, order)
+        let clamped = dst if dst < n_ranks else n_ranks - 1
+        var b = buckets[clamped]
+        buckets[clamped] = []
+        b.push(r)
+        buckets[clamped] = b
+
+    # Serialize each bucket for `world.exchange`
+    var outbox: [[u8]] = []
+    var local_ok = true
+    var err_msg = ""
+    for dst in 0..n_ranks:
+        match encode_record_batch(buckets[dst]):
+            case Ok(bytes):
+                outbox.push(bytes)
+            case Err(e):
+                local_ok = false
+                err_msg = "serialize bucket failed: " + codec.codec_error_name(e)
+                outbox.push([])
+
+    # Uniform check before any early return so ranks never disagree on collectives!
+    let all_enc_ok = world.all(local_ok)
+    if not all_enc_ok:
+        return Err(err_msg if err_msg != "" else "a peer rank failed to serialize")
+
+    # Step 4: all-to-all exchange
+    let inbox = world.exchange(outbox)
+
+    # Step 5: decode received sorted runs and k-way merge
+    var incoming_runs: [[Record]] = []
+    var dec_ok = true
+    var dec_err = ""
+    for buf in inbox:
+        match decode_record_batch(buf):
+            case Ok(rs):
+                if len(rs) > 0:
+                    incoming_runs.push(rs)
+            case Err(e):
+                dec_ok = false
+                dec_err = "deserialize bucket failed: " + codec.codec_error_name(e)
+
+    let all_dec_ok = world.all(dec_ok)
+    if not all_dec_ok:
+        return Err(dec_err if dec_err != "" else "a peer rank failed to deserialize")
+
+    let merged = sorter.kway_merge(incoming_runs, order)
+
+    # Step 6: verify local + cross-rank boundary sortedness using `world.shift`
+    let local_check = sorter.verify_sorted(merged, order)
+    let local_count = len(merged)
+    let global_count = world.sum(local_count)
+    let all_counts = world.gather_all(local_count)
+    let pstats = partition.compute_partition_stats(all_counts)
+    let skew = partition.skew_ratio_percent(pstats)
+
+    # Exchange last key with next rank (shift +1) to verify boundary monotonicity.
+    # For empty ranks, propagate a sentinel flag so non-empty neighbors still compare.
+    let has_data = len(merged) > 0
+    let first_key = merged[0].key if has_data else 0
+    let last_key = merged[len(merged) - 1].key if has_data else 0
+
+    let prev_has = world.shift(has_data, 1, false)
+    let prev_last = world.shift(last_key, 1, 0)
+
+    var boundary_ok = local_check.is_sorted
+    if rank > 0 and has_data and prev_has:
+        match order:
+            case SortOrder.Asc:
+                if prev_last > first_key:
+                    boundary_ok = false
+            case SortOrder.Desc:
+                if prev_last < first_key:
+                    boundary_ok = false
+
+    let global_ok = world.all(boundary_ok)
+    return Ok(
+        DistributedSortResult(
+            local_sorted=merged,
+            global_count=global_count,
+            global_sorted_ok=global_ok,
+            splitters=part.splitters,
+            skew_percent=skew
+        )
+    )
+
+struct DistributedAggResult:
+    rows: [agg.AggRow]
+    total_input_records: int
+    total_groups: int
+    global_sum_metric: float
+
+    invariant 0 <= self.total_input_records
+    invariant 0 <= self.total_groups
+
+# Distributed Map-Reduce with local combiner -> hash-shuffle -> reduce -> gather_all.
+fn distributed_mapreduce(
+    local_recs: [Record],
+    filter_pred: FilterExpr,
+    spec: agg.AggSpec
+) -> Result[DistributedAggResult, str]:
+    let n_ranks = world.size()
+    let capped_ranks = min(n_ranks, 1024)
+
+    # Map + Filter
+    var filtered: [Record] = []
+    for r in local_recs:
+        if eval_filter(filter_pred, r):
+            filtered.push(r)
+
+    let total_in = world.sum(len(filtered))
+
+    # Local Combiner
+    let local_table = agg.aggregate_local(filtered, spec)
+
+    # Hash-partition partial aggregate states by group name
+    var part_tables: [{str: agg.AggState}] = [{} for _ in 0..n_ranks]
+    for g in local_table:
+        let dst = partition.hash_partition_str(g, capped_ranks)
+        let clamped = dst if dst < n_ranks else n_ranks - 1
+        var pt = part_tables[clamped]
+        part_tables[clamped] = {}
+        pt[g] = local_table[g]
+        part_tables[clamped] = pt
+
+    var outbox: [[u8]] = []
+    var enc_ok = true
+    var enc_err = ""
+    for dst in 0..n_ranks:
+        match agg.encode_agg_table(part_tables[dst]):
+            case Ok(bs):
+                outbox.push(bs)
+            case Err(e):
+                enc_ok = false
+                enc_err = "encode agg bucket failed: " + codec.codec_error_name(e)
+                outbox.push([])
+
+    let all_enc_ok = world.all(enc_ok)
+    if not all_enc_ok:
+        return Err(enc_err if enc_err != "" else "peer rank failed encoding agg bucket")
+
+    # All-to-all shuffle
+    let inbox = world.exchange(outbox)
+
+    var tables: [{str: agg.AggState}] = []
+    var dec_ok = true
+    var dec_err = ""
+    for buf in inbox:
+        match agg.decode_agg_table(buf):
+            case Ok(t):
+                tables.push(t)
+            case Err(e):
+                dec_ok = false
+                dec_err = "decode agg bucket failed: " + codec.codec_error_name(e)
+
+    let all_dec_ok = world.all(dec_ok)
+    if not all_dec_ok:
+        return Err(dec_err if dec_err != "" else "peer rank failed decoding agg bucket")
+
+    # Reduce per-rank owned groups
+    let reduced = agg.merge_agg_tables(tables)
+    var encoded_final: [u8] = []
+    match agg.encode_agg_table(reduced):
+        case Ok(bs):
+            encoded_final = bs
+        case Err(_):
+            pass
+
+    # Gather all finalized group partitions to every rank for deterministic global report
+    let all_final_bufs = world.gather_all(encoded_final)
+    var final_tables: [{str: agg.AggState}] = []
+    var fin_ok = true
+    for fb in all_final_bufs:
+        match agg.decode_agg_table(fb):
+            case Ok(t):
+                final_tables.push(t)
+            case Err(_):
+                fin_ok = false
+
+    if not fin_ok:
+        return Err("failed decoding gathered final agg tables")
+
+    let global_table = agg.merge_agg_tables(final_tables)
+    var rows = agg.finalize_table(global_table, spec.kind)
+    rows = agg.sort_agg_rows_by_metric_desc(rows)
+
+    var local_metric_sum = 0.0
+    for g in reduced:
+        local_metric_sum += reduced[g].sum_val
+    let global_sum = world.sum(local_metric_sum)
+
+    return Ok(
+        DistributedAggResult(
+            rows=rows,
+            total_input_records=total_in,
+            total_groups=len(rows),
+            global_sum_metric=global_sum
+        )
+    )

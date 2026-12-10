@@ -1,0 +1,1 @@
+aarch64-linux-gnu-objdump -d --no-show-raw-insn /mnt/c/Users/konar/code/brine/tmp/arm22/arm-binaries/brn | awk '$2=="<solver__fm_unsat>:"{p=1} p&&/^$/{exit} p' > /mnt/c/Users/konar/code/brine/tmp/fm22.dis

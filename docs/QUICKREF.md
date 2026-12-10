@@ -6,13 +6,15 @@ Blocks use `:` plus 4-space indentation. Comments start with `#`.
 ## Programs and commands
 
 ```
-brine new hello && cd hello    # create a project (brine.toml, src/main.br, AGENTS.md)
+brine new hello && cd hello    # create a project (brine.toml, src/main.br, RULES.br, AGENTS.md)
 brine run                      # build + run          brine run file.br -- args
+brine build --lib --release f  # verified shared library (.dll/.so/.dylib) + .h + .py
 brine check                    # type-check + prove   brine check --report
 brine check --typed            # also require a written type on every variable
 brine check --proven           # also require every runtime check to be proven away
 brine test                     # run test blocks      brine test "name filter"
 brine fmt                      # format               brine fmt --check
+brine lsp                      # Language Server Protocol server over stdio JSON-RPC
 brine spec-diff --base main    # which specs got weaker since a git revision
 brine run --ranks 4            # 4 cooperating processes (world module)
 brine debug file.br            # debug build in gdb/lldb: break file.br:12, step, print x
@@ -35,9 +37,10 @@ WebAssembly runs on one thread (`par` runs in order, same results) and as one
 | `bool` | `true`, `false` |
 | `str` | `"hi\n"`, `f"x = {x}, pi = {pi:.3f}"` |
 | arrays `[T]` | `[1, 2, 3]`, `[0.0] * n`, `[i * i for i in 0..n if i % 2 == 0]` |
-| maps `{K: V}` | `{"ann": 31, "bob": 27}`, `var m: {str: int} = {}` |
+| maps `{K: V}` | `{"ann": 31, "bob": 27}`, `{w: len(w) for w in words}`, `var m: {str: int} = {}` |
 | tuples `(A, B)` | `(1, "one")`, `pair.0` |
-| structs | `Point(x=1, y=2)` or `Point(1, 2)` |
+| structs | `Point(x=1, y=2)`, `Point(1, 2)`, `Point(..base, x=9)` |
+| type aliases | `type UserId = u64`, `type Pair[T] = (T, T)` |
 
 * No implicit conversions. Convert explicitly: `float(i)`, `int(x)` (truncates),
   `i32(n)` (checked), `str(v)`, `int("42")` (parses), `float("2.5")`. A literal
@@ -71,8 +74,15 @@ WebAssembly runs on one thread (`par` runs in order, same results) and as one
   `x.rotate_left(n)` / `rotate_right(n)` rotate the bits (`n` modulo the width).
   `x.count_ones()`, `x.leading_zeros()`, `x.trailing_zeros()` give an `int`
   (the width for 0: `u64(0).trailing_zeros() == 64`).
-* Float bits: `x.to_bits()` is the IEEE 754 encoding of a `float` as a `u64` (of
-  an `f32` as a `u32`); `float.from_bits(u)` and `f32.from_bits(u)` go back.
+  Endian bytes (any integer width): `x.to_le_bytes()` and `x.to_be_bytes()`
+  return `[u8]` of length `bits / 8`; `u32.from_le_bytes(bs)` /
+  `u32.from_be_bytes(bs)` (and the same for `i8..i128`, `u8..u128`, `int`) decode
+  back (panicking if `len(bs)` doesn't match unless proven).
+* Float predicates & bits: `x.is_nan()`, `x.is_inf()`, and `x.is_finite()` work
+  on `float` and `f32` (and are tracked soundly by the prover in specs, arithmetic,
+  `sqrt`, `abs`, `min`/`max`, comparisons, and `par [...]` float maps).
+  `x.to_bits()` is the IEEE 754 encoding of a `float` as a `u64` (of an `f32` as
+  a `u32`); `float.from_bits(u)` and `f32.from_bits(u)` go back.
 * `<`, `<=`, `>`, `>=` work on numbers, strings (byte order), enums without data
   (declaration order) and tuples and structs whose parts all support them (not
   on `bool`: write `a and not b` for `b < a`). Those
@@ -124,11 +134,22 @@ else:
 
 let sign = "neg" if x < 0 else "non-neg"   # conditional expression
 
+if let Some(v) = opt:   # pattern-matching branch (`elif let`, `elif`, `else` work too)
+    print(v)
+
+let Some(v) = opt else: # guard-let: `else:` must diverge (`return`/`break`/`continue`/`panic`)
+    return -1
+
+while let Some(v) = next_item():
+    pass
+
 for i in 0..n:          # 0, 1, ..., n-1        (also: 0..=n, range(a, b, step))
     pass
 for x in xs:            # iterates over a snapshot of xs
     pass
 for i, x in enumerate(xs):  # unpack tuples: (0, xs[0]), (1, xs[1]), ...
+    pass
+for a, b in zip(xs, ys):    # pairs up to min(len(xs), len(ys))
     pass
 for i, (k, v) in enumerate(pairs):  # nested tuples too (also in comprehensions)
     pass
@@ -142,8 +163,11 @@ Comparisons chain: `0 <= i < n`. Logic is `and`, `or`, `not`.
 ## Functions
 
 ```python
-fn area(w: float, h: float) -> float:
+fn area(w: float, h: float = 1.0) -> float:  # optional default values (evaluated at call site)
     return w * h
+
+let a = area(3.0)                    # uses h = 1.0
+let b = area(h=2.0, w=3.0)           # keyword arguments in any order (after positionals)
 
 fn fill(ref xs: [int], v: int):      # `ref` param: changes the caller's variable
     for i in 0..len(xs):
@@ -174,8 +198,8 @@ local types are inferred.
 
 ```python
 struct Particle:
-    pos: float
-    vel: float
+    pos: float = 0.0                 # default field values
+    vel: float = 0.0
 
     fn step(ref self, dt: float):    # method that modifies its receiver
         self.pos += self.vel * dt
@@ -186,7 +210,8 @@ struct Particle:
     fn at_rest(pos: float) -> Particle:   # no `self`: call as Particle.at_rest(1.0)
         return Particle(pos=pos, vel=0.0)
 
-var p = Particle(pos=0.0, vel=2.0)
+var p = Particle(vel=2.0)            # pos defaults to 0.0
+let q = Particle(..p, pos=1.0)       # functional update: copies other fields from `p`
 p.step(0.1)
 print(p, p.energy())                 # Particle(pos=0.2, vel=2.0) 2.0
 ```
@@ -260,8 +285,10 @@ Alternatives may bind names when each binds the same ones with the same types:
 `case Shape.Circle(n) | Shape.Square(n):` (E0321 otherwise). With a guard,
 each alternative is tried in turn: `case (x, _) | (_, x) if x > 5:` matches `(1, 9)`.
 Every `match` must handle every value (error E0320 shows one it misses);
-end with `case _:` when listing values isn't possible. Variant data is read with
-`match`, never with `.field`.
+end with `case _:` when listing values isn't possible. `match` can also be used
+as an expression (`let x = match v: case A: 1 ...`), with single-line or block
+arms (diverging arms like `return`/`break`/`panic` match any type). Variant data
+is read with `match`, `if let`, or `let ... else`, never with `.field`.
 
 Cost: an enum whose variants hold at most 64 bytes and that can't contain itself
 (`Shape`, `Option[int]`, `Result[int, str]`) is stored in place, like a struct: making
@@ -317,7 +344,10 @@ fn main() -> Result[(), str]:           # an Err prints "error: ..." and exits w
 
 `Option[T]` (`Some(value)`, `None`) and `Result[T, E]` (`Ok(value)`, `Err(error)`)
 are always available. Methods: `is_some()`, `is_none()`, `is_ok()`, `is_err()`,
-`unwrap()` (panics on `None`, and on `Err` with the error), `unwrap_or(default)`, `ok()` (Result to Option).
+`unwrap()` (panics on `None`, and on `Err` with the error), `unwrap_or(default)`,
+`ok_or(err)` (Option to Result), `ok()`, `err()`, and `unwrap_err()` (Result).
+Type aliases (`type Name = Type`, `type Pair[T] = (T, T)`) give short names to
+existing types and work across module imports.
 Each use of a generic function or type with new type arguments makes a
 specialized copy, so generic code is as fast as hand-written code. A generic
 function's body is checked for each set of type arguments it's used with:
@@ -433,7 +463,7 @@ Both accept `_` between digits (`"1_000"`), as `int()` and `float()` do.
 Format specs in f-strings, as in Python: `{x:.2f}` (fixed), `{x:.3e}`
 (scientific), `{x:g}` / `{x:.10g}` (general: the shorter of the two, trailing
 zeros dropped), `{n:,}` / `{x:,.2f}` (thousands separators: `1,234,567.89`),
-`{n:x}` / `{n:b}` (hex, binary), a width `{n:8}` (`<8` to left-align, `08` to pad
+`{n:d}` / `{n:x}` / `{n:b}` (decimal, hex, binary), a width `{n:8}` (`<8` to left-align, `08` or `08d` to pad
 with zeros) and combinations like `{x:>12,.2f}`.
 
 ## Maps
@@ -464,7 +494,7 @@ them: `print(x, end="")`), `len`, `abs`, `min(a, b)`, `max(a, b)`, `sqrt`, `sin`
 `floor`, `ceil`, `round`, `clock()` (seconds),
 `args()` (the command-line arguments as `[str]`, without the program's name:
 `brine run app.br -- a b` gives `["a", "b"]`), `exit(code)`, `panic(msg)`,
-`eprint(...)` (print to stderr), `ord(c)`, `chr(n)`, `enumerate(xs)`, `flush()`.
+`eprint(...)` (print to stderr), `ord(c)`, `chr(n)`, `enumerate(xs)`, `zip(xs, ys)`, `flush()`.
 On floats, `min` and `max` ignore a NaN (the other argument wins; both NaN gives
 NaN) and order `-0.0` below `0.0`, the same on every target.
 
@@ -558,6 +588,7 @@ of options (or of an array of them), or `None`; it stops at that element.
 
 ```python
 let ys = par [f(x) for x in xs]              # parallel map
+let evens = par [x * 2 for x in xs if x % 2 == 0]  # parallel filter-map (deterministic order)
 let total = par sum(x * x for x in xs)        # parallel reduction
 let at = par first(Some(i) if ok(i) else None for i in 0..n)  # parallel search
 var out = [0.0] * n
@@ -605,6 +636,8 @@ use local arrays kept in the stack frame, see Arrays); on NVIDIA GPUs also
 floats, and passing them to functions). Strings, maps, other new arrays, printing,
 `sin`/`exp`/`log`/`pow` and the like keep a body on the CPU.
 `BRINE_GPU=off|on|auto` (default `auto`; `on` uses the GPU whenever it can),
+`BRINE_GPU_CACHE_MB=1024` tunes the VRAM cache that keeps arrays resident
+between `par` constructs (invalidated automatically on CPU writes), and
 `BRINE_GPU_LOG=1` prints where each construct ran and why. With `--ranks`, the
 k-th rank on a machine uses its k-th GPU and the ranks beyond its GPUs stay on the
 CPU (ranks sharing a GPU queue for it); `on` shares the GPUs out instead.
@@ -656,11 +689,17 @@ fn clamp(x: int, lo: int, hi: int) -> int:
     return x
 
 fn index_of(xs: [int], target: int) -> int:
+    requires forall i in 0..len(xs): forall j in i..len(xs): xs[i] <= xs[j]
     ensures -1 <= result < len(xs)
+    ensures result >= 0 or forall k in 0..len(xs): xs[k] != target
+    ensures result < 0 or xs[result] == target
     var lo = 0
     var hi = len(xs)
     while lo < hi:
         invariant 0 <= lo <= hi <= len(xs)     # holds before every iteration
+        invariant forall k in 0..lo: xs[k] < target
+        invariant forall k in hi..len(xs): xs[k] > target
+        decreases hi - lo                      # proven >= 0 and strictly decreasing
         let mid = lo + (hi - lo) / 2
         if xs[mid] == target:                  # bounds check proven: removed
             return mid
@@ -670,10 +709,19 @@ fn index_of(xs: [int], target: int) -> int:
             hi = mid
     return -1
 ```
-* `requires`, `ensures`, `invariant` and `prove e` **must** be proven at compile
-  time; if the prover can't, it's an error listing the facts it knew and, when
-  it finds some, values it can't rule out (`len(xs) = 0`): either the code is
-  wrong for them, or it needs a fact that excludes them.
+* `requires`, `ensures`, `invariant`, `decreases` and `prove e` **must** be
+  proven at compile time; if the prover can't, it's an error listing the facts
+  it knew and, when it finds some, values it can't rule out (`len(xs) = 0`):
+  either the code is wrong for them, or it needs a fact that excludes them.
+* `decreases e1, e2, ...` proves termination on `while` loops and recursive (or
+  mutually recursive) functions: every measure must be `>= 0` and strictly
+  decrease lexicographically on every back-edge or recursive call (`E0614`).
+* `old(expr)` inside `ensures` refers to a parameter's (or `ref self`'s) value
+  at function entry (`ensures self.val == old(self.val) + by`).
+* `forall x in iter: body` and `exists x in iter: body` quantify over ranges
+  (`0..n`, `0..=n`) or arrays (`xs`) in specs and runtime expressions (`assert`).
+  The prover tracks array writes (`xs[i] = v`), pushes, `[v] * n`, `.sort()`,
+  and integer `par [...]` / `[...]` comprehensions.
 * A function's `requires` must be able to hold together: `requires n > 0` and
   `requires n < 0` is an error (E0608), since every claim in the body would be
   proven without meaning anything.
@@ -693,12 +741,16 @@ fn index_of(xs: [int], target: int) -> int:
   `--proven`), each of them is an error (E0607): outside `test` blocks, the
   program can't stop on a failed check.
 * A proof means only what its spec says. `brine spec-diff` compares every
-  `requires`, `ensures` and struct `invariant` with a git revision (`--base`,
+  `requires`, `ensures`, struct `invariant` and `RULES.br` rule with a git revision (`--base`,
   default `HEAD`) by asking the prover, so `0 <= i < n` and `i >= 0 and i < n`
   are the same spec. It fails when one promises less: an `ensures` or
-  `invariant` that no longer follows, or a `requires` that asks more of callers.
+  `invariant` that no longer follows, a `requires` that asks more of callers,
+  or a `RULES.br` rule that was weakened, changed or removed.
   It also counts the runtime checks left before and after. Run it in CI against
   the base branch, so a reviewer sees each weaker spec.
+* Specifications (`requires`, `ensures`, `invariant`, `prove`) may also inspect
+  `Option` and `Result` values with `is_some()`, `is_none()`, `is_ok()`,
+  `is_err()` and `unwrap()`.
 
 ## Rules: RULES.br, what the program promises
 
@@ -729,9 +781,12 @@ rule "a sensor glitch can never crash the controller":
 * A rule is a block like a `test` whose inputs (`for x: T, ...`) can be any
   value of their types that meets its `requires`; struct invariants hold for
   them, as everywhere. Its body is checked and proven like a function's.
-* **The code a rule covers can't stop the program.** That is everything its body
-  and its `proven` lines call, directly or not: every runtime check there must be
-  proven away (E0607), and it can't reach `panic`, `exit` or `unwrap()` (E0611).
+* **The code a rule covers can't stop the program or loop forever.** That is
+  everything its body and its `proven` lines call, directly or not: every
+  runtime check there must be proven away (E0607), it can't reach `panic`,
+  `exit` or `unwrap()` (E0611), and every `while` loop and recursive cycle must
+  be proven to terminate (E0614; simple loop bounds prove automatically, others
+  use `decreases`).
 * `effects m: ...` is decided over everything `m` calls (E0612). The effects
   are `files`, `console`, `processes`, `clock`, `environment`, `network`, `world`
   and `extern` (C code); `none` allows none of them.
@@ -746,9 +801,8 @@ rule "a sensor glitch can never crash the controller":
   for tools). `--explain` renders the rules in plain English, mechanically, for
   the owner to check they say what was meant. `--receipt` writes a summary for a
   pull request, and `--base main` adds what the change approved.
-* What's not covered: a rule holds whenever the code it runs returns (loops and
-  recursion aren't proven to end yet), and running out of memory or stack.
-  `extern fn` C code is trusted, and the receipt lists what each rule reaches.
+* What's not covered: running out of memory or stack, and `extern fn` C code,
+  which is trusted (and listed in the receipt).
 
 ## Modules
 
@@ -787,7 +841,9 @@ the start of a line in a `match`), so both are fine as names elsewhere.
 `brine` running the tests, so a test can run the compiler. A test that runs longer
 than 300 seconds is stopped and fails (`brine test --timeout <seconds>`; 0: no limit).
 
-## C interop
+## C and Python interop
+
+Calling out to C:
 
 ```python
 extern fn rand() -> i32     # declare a C standard library function
@@ -798,3 +854,24 @@ floats, bools or nothing; the types must match the C declaration (`int` is
 `i32`, `size_t` is `u64` on 64-bit targets and `u32` in WebAssembly). A `str`
 reaches C as a NUL-terminated `const char *` copy that lives until the call
 returns (a string containing a NUL byte panics). Strings can't be returned.
+
+Exporting a verified brine library to Python, C, or Rust:
+
+```python
+export fn clamp_batch(xs: [int], lo: int, hi: int) -> [int]:
+    requires lo <= hi
+    ensures len(result) == len(xs)
+    ensures forall i in 0..len(result): lo <= result[i] <= hi
+    return par [max(lo, min(hi, x)) for x in xs]
+```
+Build with `brine build --lib --release file.br -o out/core` (or `--target lib`).
+This emits a self-contained shared library (`.dll`/`.so`/`.dylib`), a C11 header
+(`core.h`), and a zero-dependency typed Python 3 module (`core.py`). Supported
+types are scalars (`i8..i64`, `u8..u64`, `int`, `f32`, `float`, `bool`), `str`,
+flat structs of scalar fields (`Order`), flat arrays `[T]` (including `[Order]`),
+`()`, and `Result[T, str]` return values (`E0708` otherwise). Every `struct
+invariant` and `requires` clause (including pure predicates and `forall`) is
+enforced automatically at the FFI boundary, input arrays are passed as zero-copy
+copy-on-write views, returned arrays come back as zero-copy `BrineArray` buffers
+(`memoryview` / `__array_interface__` / `Sequence`), and panics are isolated
+into error codes / Python `RuntimeError` without killing the host.

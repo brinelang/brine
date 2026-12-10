@@ -238,14 +238,22 @@ fn is_ident_char(c: str) -> bool:
 
 # the value of a digit in bases up to 36, or 99 for anything else
 fn digit_value(c: str) -> int:
-    if c.is_digit():
-        return ord(c) - ord("0")
-    if c.is_alpha():
-        return ord(c.lower()) - ord("a") + 10
+    ensures 0 <= result <= 99
+    let bs = c.bytes()
+    if len(bs) != 1:
+        return 99
+    let b = int(bs[0])
+    if 48 <= b <= 57:
+        return b - 48
+    if 65 <= b <= 90:
+        return b - 65 + 10
+    if 97 <= b <= 122:
+        return b - 97 + 10
     return 99
 
 # number of bytes in the UTF-8 character that starts with byte `b`
 fn utf8_len(b: int) -> int:
+    ensures 1 <= result <= 4
     if b < 0x80:
         return 1
     if b < 0xe0:
@@ -258,7 +266,8 @@ fn utf8_len(b: int) -> int:
 # doesn't fit in a `u128` (the checker knows which type a literal needs)
 fn parse_uint(digits: str, radix: int) -> Option[u128]:
     requires 2 <= radix <= 36
-    if digits == "":
+    ensures len(digits) > 0 or result.is_none()
+    if len(digits) == 0:
         return None
     let r = u128(radix)
     var value: u128 = 0
@@ -267,9 +276,9 @@ fn parse_uint(digits: str, radix: int) -> Option[u128]:
         if v >= radix:
             return None
         let dv = u128(v)
-        if value > (u128_max() - dv) / r:
+        if value > u128_max().wrapping_sub(dv) / r:
             return None
-        value = value * r + dv
+        value = value.wrapping_mul(r).wrapping_add(dv)
     return Some(value)
 
 struct Lexer:
@@ -288,6 +297,22 @@ struct Lexer:
     keywords: {str: Kw}
     singles: {str: Tok}
 
+    invariant 0 <= self.pos <= len(self.text)
+    invariant len(self.bytes) == len(self.text)
+    invariant len(self.indents) >= 1
+    invariant 0 <= self.base <= 1000000000
+    invariant 0 <= self.depth
+
+    # Slice `lo..hi` safely via UTF-8 byte decoding (never panics on arbitrary offsets).
+    fn slice_str(self, lo: int, hi: int) -> str:
+        if lo < 0 or hi < lo or hi > len(self.bytes):
+            return ""
+        match str.from_utf8(self.bytes[lo:hi]):
+            case Ok(s):
+                return s
+            case Err(_):
+                return ""
+
     # the one-character string at `i`, or "" past the end
     fn at(self, i: int) -> str:
         if 0 <= i < len(self.text):
@@ -301,16 +326,21 @@ struct Lexer:
         return self.at(self.pos + 1)
 
     fn done(self) -> bool:
+        ensures result == (self.pos >= len(self.text))
         return self.pos >= len(self.text)
 
     fn push(ref self, tok: Tok, lo: int, hi: int):
+        requires 0 <= lo <= len(self.text) and 0 <= hi <= len(self.text)
+        ensures len(self.toks) >= 1
         self.toks.push(Token(tok=tok, lo=self.base + lo, hi=self.base + hi))
 
     # the span of bytes `lo..hi` of this text, as offsets in the file
     fn span(self, lo: int, hi: int) -> Span:
+        requires 0 <= lo <= len(self.text) and 0 <= hi <= len(self.text)
         return Span(file=self.file, lo=self.base + lo, hi=self.base + hi)
 
     fn error(ref self, code: str, msg: str, lo: int, hi: int, label: str, help: str):
+        requires 0 <= lo <= len(self.text) and 0 <= hi <= len(self.text)
         var d = diag.error(code, msg).label(self.span(lo, hi), label)
         if help != "":
             d = d.with_help(help)
@@ -327,6 +357,7 @@ struct Lexer:
         replacement: str,
         fix_msg: str
     ) -> Diag:
+        requires 0 <= lo <= len(self.text) and 0 <= hi <= len(self.text)
         return (
             diag.error(code, msg)
             .label(self.span(lo, hi), label)
@@ -334,12 +365,22 @@ struct Lexer:
         )
 
     fn run(ref self):
+        ensures len(self.toks) >= 1
         while true:
+            invariant 0 <= self.pos <= len(self.text)
+            invariant len(self.indents) >= 1
+            invariant 0 <= self.depth
+            decreases len(self.text) - self.pos
             if self.at_line_start and self.layout and self.depth == 0:
                 if not self.handle_indent():
                     break
             # skip whitespace within the line
-            while self.peek() == " " or self.peek() == "\t" or self.peek() == "\r":
+            let ws_start = self.pos
+            while not self.done() and (
+                self.peek() == " " or self.peek() == "\t" or self.peek() == "\r"
+            ):
+                invariant ws_start <= self.pos <= len(self.text)
+                decreases len(self.text) - self.pos
                 self.pos += 1
             if self.done():
                 break
@@ -355,7 +396,10 @@ struct Lexer:
             elif c == "\\" and (self.peek2() == "\n" or self.peek2() == "\r"):
                 # a backslash at the end of a line joins it with the next
                 self.pos += 1
-                while self.peek() == "\r" or self.peek() == "\n":
+                let bs_start = self.pos
+                while not self.done() and (self.peek() == "\r" or self.peek() == "\n"):
+                    invariant bs_start <= self.pos <= len(self.text)
+                    decreases len(self.text) - self.pos
                     let was_newline = self.peek() == "\n"
                     self.pos += 1
                     if was_newline:
@@ -375,11 +419,13 @@ struct Lexer:
         if self.layout:
             self.newline(end)
             while len(self.indents) > 1:
+                invariant len(self.indents) >= 1
                 self.indents.pop()
                 self.push(Tok.Dedent, end, end)
         self.push(Tok.Eof, end, end)
 
     fn newline(ref self, at: int):
+        requires 0 <= at <= len(self.text)
         let n = len(self.toks)
         if n == 0:
             return
@@ -395,25 +441,40 @@ struct Lexer:
                 self.push(Tok.Newline, at, at)
 
     fn comment(ref self):
+        requires self.pos < len(self.text)
+        ensures self.pos > old(self.pos)
         let lo = self.pos
+        self.pos += 1
         while not self.done() and self.peek() != "\n":
+            invariant lo < self.pos <= len(self.text)
+            decreases len(self.text) - self.pos
             self.pos += 1
         if self.keep_comments:
-            self.push(Tok.Comment(self.text[lo:self.pos].rstrip()), lo, self.pos)
+            self.push(Tok.Comment(self.slice_str(lo, self.pos).rstrip()), lo, self.pos)
 
     # Measure the indentation of the next non-blank line and emit INDENT/DEDENT.
     # Returns false at the end of the input.
     fn handle_indent(ref self) -> bool:
+        ensures self.pos >= old(self.pos)
+        let start = self.pos
         while true:
+            invariant start <= self.pos <= len(self.text)
+            invariant len(self.indents) >= 1
+            decreases len(self.text) - self.pos
             let line_start = self.pos
             var width = 0
             var tab_at = -1
-            while self.peek() == " " or self.peek() == "\t":
+            while not self.done() and (self.peek() == " " or self.peek() == "\t"):
+                invariant line_start <= self.pos <= len(self.text)
+                invariant 0 <= width <= 1000000
+                invariant tab_at == -1 or (0 <= tab_at < len(self.text))
+                decreases len(self.text) - self.pos
                 if self.peek() == "\t":
                     if tab_at < 0:
                         tab_at = self.pos
-                    width += 4
-                else:
+                    if width <= 999996:
+                        width += 4
+                elif width < 1000000:
                     width += 1
                 self.pos += 1
             if self.done():
@@ -439,7 +500,8 @@ struct Lexer:
                 self.indents.push(width)
                 self.push(Tok.Indent, line_start, self.pos)
             elif width < top:
-                while width < self.indents[len(self.indents) - 1]:
+                while len(self.indents) > 1 and width < self.indents[len(self.indents) - 1]:
+                    invariant len(self.indents) >= 1
                     self.indents.pop()
                     self.push(Tok.Dedent, self.pos, self.pos)
                 if width != self.indents[len(self.indents) - 1]:
@@ -457,10 +519,15 @@ struct Lexer:
         return false
 
     fn ident(ref self):
+        requires self.pos < len(self.text)
+        ensures self.pos > old(self.pos)
         let lo = self.pos
-        while is_ident_char(self.peek()):
+        self.pos += 1
+        while not self.done() and is_ident_char(self.peek()):
+            invariant lo < self.pos <= len(self.text)
+            decreases len(self.text) - self.pos
             self.pos += 1
-        let word = self.text[lo:self.pos]
+        let word = self.slice_str(lo, self.pos)
         match self.keywords.get(word):
             case Some(k):
                 self.push(Tok.Keyword(k), lo, self.pos)
@@ -468,15 +535,19 @@ struct Lexer:
                 self.push(Tok.Ident(word), lo, self.pos)
 
     fn number(ref self):
+        requires self.pos < len(self.text)
+        ensures self.pos > old(self.pos)
         let lo = self.pos
         let p2 = self.peek2().lower()
         if self.peek() == "0" and (p2 == "x" or p2 == "b" or p2 == "o"):
             let radix = 16 if p2 == "x" else 2 if p2 == "b" else 8
-            self.pos += 2
+            self.pos = min(self.pos + 2, len(self.text))
             let ds = self.pos
-            while is_ident_char(self.peek()):
+            while not self.done() and is_ident_char(self.peek()):
+                invariant ds <= self.pos <= len(self.text)
+                decreases len(self.text) - self.pos
                 self.pos += 1
-            match parse_uint(self.text[ds:self.pos].replace("_", ""), radix):
+            match parse_uint(self.slice_str(ds, self.pos).replace("_", ""), radix):
                 case Some(v):
                     self.push(Tok.Int(v), lo, self.pos)
                 case None:
@@ -490,28 +561,47 @@ struct Lexer:
                     )
                     self.push(Tok.Int(0), lo, self.pos)
             return
-        while self.peek().is_digit() or self.peek() == "_":
+        self.pos += 1
+        while not self.done() and (self.peek().is_digit() or self.peek() == "_"):
+            invariant lo < self.pos <= len(self.text)
+            decreases len(self.text) - self.pos
             self.pos += 1
         var is_float = false
-        if self.peek() == "." and self.peek2().is_digit():
+        if not self.done() and self.peek() == "." and self.peek2().is_digit():
             is_float = true
             self.pos += 1
-            while self.peek().is_digit() or self.peek() == "_":
+            while not self.done() and (self.peek().is_digit() or self.peek() == "_"):
+                invariant lo < self.pos <= len(self.text)
+                decreases len(self.text) - self.pos
                 self.pos += 1
-        if self.peek() == "e" or self.peek() == "E":
+        if not self.done() and (self.peek() == "e" or self.peek() == "E"):
             let save = self.pos
             self.pos += 1
-            if self.peek() == "+" or self.peek() == "-":
+            if not self.done() and (self.peek() == "+" or self.peek() == "-"):
                 self.pos += 1
-            if self.peek().is_digit():
+            if not self.done() and self.peek().is_digit():
                 is_float = true
-                while self.peek().is_digit():
+                while not self.done() and self.peek().is_digit():
+                    invariant lo < self.pos <= len(self.text)
+                    decreases len(self.text) - self.pos
                     self.pos += 1
             else:
                 self.pos = save
-        let s = self.text[lo:self.pos].replace("_", "")
+        let s = self.slice_str(lo, self.pos).replace("_", "")
         if is_float:
-            self.push(Tok.Float(float(s)), lo, self.pos)
+            match s.to_float():
+                case Some(v):
+                    self.push(Tok.Float(v), lo, self.pos)
+                case None:
+                    self.error(
+                        "E0101",
+                        "invalid float literal",
+                        lo,
+                        self.pos,
+                        "not a valid number",
+                        ""
+                    )
+                    self.push(Tok.Float(0.0), lo, self.pos)
             return
         match parse_uint(s, 10):
             case Some(v):
@@ -529,6 +619,8 @@ struct Lexer:
 
     # The character an escape stands for; `pos` is just after the backslash.
     fn escape(ref self) -> str:
+        requires self.pos >= 1
+        ensures self.pos >= old(self.pos)
         let lo = self.pos - 1
         if self.done() or self.peek() == "\n":
             # the string is unterminated; let the caller report that
@@ -546,16 +638,19 @@ struct Lexer:
                 return "\0"
             case "\\" | "\"" | "'" | "{" | "}":
                 return c
-            case "u" if self.peek() == "{":
+            case "u" if not self.done() and self.peek() == "{":
                 self.pos += 1
                 let s = self.pos
-                while digit_value(self.peek()) < 16:
+                while not self.done() and digit_value(self.peek()) < 16:
+                    invariant s <= self.pos <= len(self.text)
+                    decreases len(self.text) - self.pos
                     self.pos += 1
-                let hex = self.text[s:self.pos]
-                if self.peek() == "}":
+                let hex = self.slice_str(s, self.pos)
+                if not self.done() and self.peek() == "}":
                     self.pos += 1
                 var code = 0
                 for d in hex:
+                    invariant 0 <= code <= 18000000
                     if code <= 0x10ffff:
                         code = code * 16 + digit_value(d)
                 if len(hex) == 0 or code > 0x10ffff or 0xd800 <= code <= 0xdfff:
@@ -564,7 +659,8 @@ struct Lexer:
                 return chr(code)
             case _:
                 # step over the whole character, not just its first byte
-                self.pos += utf8_len(int(self.bytes[self.pos - 1])) - 1
+                let step = utf8_len(int(self.bytes[self.pos - 1])) - 1
+                self.pos = min(self.pos + step, len(self.text))
                 self.error(
                     "E0101",
                     "unknown escape sequence",
@@ -577,19 +673,26 @@ struct Lexer:
 
     # the whole character at `pos`
     fn char_here(self) -> str:
-        return self.text[self.pos:self.pos + utf8_len(int(self.bytes[self.pos]))]
+        if self.pos >= len(self.bytes):
+            return ""
+        let end = min(self.pos + utf8_len(int(self.bytes[self.pos])), len(self.bytes))
+        return self.slice_str(self.pos, end)
 
     # The index just after the string literal starting with the quote at `i`
     # (inside an f-string field), or -1 if it isn't closed on its line.
     fn skip_str(self, i: int) -> int:
+        requires 0 <= i < len(self.text)
+        ensures result == -1 or (i < result <= len(self.text))
+        let n = len(self.text)
         let q = self.text[i]
         var j = i + 1
-        while j < len(self.text):
+        while j < n:
+            invariant i < j <= n
             let c = self.text[j]
             if c == "\n":
                 return -1
             if c == "\\":
-                j += 2
+                j = min(j + 2, n)
                 continue
             if c == q:
                 return j + 1
@@ -600,10 +703,14 @@ struct Lexer:
     # closing quotes there are, 0 if it isn't closed. `s` is just after the
     # opening quotes; `fmt`: braces hold expressions, which may hold strings.
     fn str_end(self, s: int, q: str, triple: bool, fmt: bool) -> (int, int):
+        requires 0 <= s <= len(self.text)
+        ensures s <= result.0 <= len(self.text) and 0 <= result.1 <= 3
         var i = s
         var depth = 0
         let n = len(self.text)
         while i < n:
+            invariant s <= i <= n
+            invariant 0 <= depth <= 1000000
             let c = self.text[i]
             if c == "\n":
                 if not triple:
@@ -611,13 +718,14 @@ struct Lexer:
                 # a field can't span lines; the expression parser reports it
                 depth = 0
             elif c == "\\":
-                i += 2
+                i = min(i + 2, n)
                 continue
             elif fmt and depth == 0 and (c == "{" or c == "}") and self.at(i + 1) == c:
-                i += 2
+                i = min(i + 2, n)
                 continue
             elif fmt and c == "{":
-                depth += 1
+                if depth < 1000000:
+                    depth += 1
             elif fmt and c == "}" and depth > 0:
                 depth -= 1
             elif depth > 0 and (c == "\"" or c == "'"):
@@ -639,23 +747,30 @@ struct Lexer:
     # A `"` left open at the end of line `eol` that a lone `"` ending a later
     # line seems to close (the text was meant to span lines): that quote, or -1.
     fn closing_quote_below(self, eol: int, q: str) -> int:
+        requires 0 <= eol <= len(self.text)
+        ensures result == -1 or (eol <= result < len(self.text))
         let n = len(self.text)
         var i = eol
         while i < n and self.text[i] != q:
+            invariant eol <= i <= n
             if self.text[i] == "\\":
-                i += 1
+                i = min(i + 2, n)
+                continue
             i += 1
         if i >= n:
             return -1
         var j = i
         while j > 0 and self.text[j - 1] != "\n":
+            invariant 0 <= j <= i
             j -= 1
         var count = 0
         while j < n and self.text[j] != "\n":
+            invariant 0 <= j <= n
+            invariant 0 <= count <= n
             if self.text[j] == "\\":
-                j += 2
+                j = min(j + 2, n)
                 continue
-            if self.text[j] == q:
+            if self.text[j] == q and count < n:
                 count += 1
             j += 1
         if count % 2 == 0 or self.at(i - 1) == "f":
@@ -663,6 +778,7 @@ struct Lexer:
         # only closing brackets, commas or a comment may follow a closing quote
         var k = i + 1
         while k < n and self.text[k] != "\n" and self.text[k] != "#":
+            invariant i < k <= n
             let c = self.text[k]
             if c != " " and c != "\r" and c != ")" and c != "]" and c != "}" and c != ",":
                 return -1
@@ -673,6 +789,11 @@ struct Lexer:
     # errors for an unclosed string. Returns the end, the number of closing
     # quotes and the indentation to remove from each line (`"""` only).
     fn open_str(ref self, lo: int, q: str, triple: bool, fmt: bool) -> (int, int, int):
+        requires 0 <= lo <= self.pos
+        ensures self.pos >= old(self.pos)
+        ensures self.pos <= result.0 <= len(self.text)
+        ensures 0 <= result.1 <= 3
+        ensures 0 <= result.2 <= result.0
         var (end, close) = self.str_end(self.pos, q, triple, fmt)
         let what = "f-string" if fmt else "string literal"
         if close == 0 and triple:
@@ -717,8 +838,14 @@ struct Lexer:
     # quotes' line included) is removed. Steps over that first line break and
     # returns the width to remove.
     fn dedent_width(ref self, end: int) -> int:
+        requires self.pos <= end <= len(self.text)
+        ensures self.pos >= old(self.pos)
+        ensures self.pos <= end
+        ensures 0 <= result <= end
+        let start = self.pos
         var i = self.pos
         while i < end and (self.text[i] == " " or self.text[i] == "\t" or self.text[i] == "\r"):
+            invariant self.pos <= i <= end
             i += 1
         let first_dropped = i < end and self.text[i] == "\n"
         if first_dropped:
@@ -728,14 +855,18 @@ struct Lexer:
         if not first_dropped:
             var k = self.pos
             while k < end and self.text[k] != "\n":
+                invariant self.pos <= k <= end
                 k += 1
             if k >= end:
                 return 0
             ls = k + 1
         var width = -1
         while ls <= end:
+            invariant 0 <= ls <= end + 1
+            invariant -1 <= width <= end
             var k = ls
             while k < end and self.text[k] == " ":
+                invariant ls <= k <= end
                 k += 1
             let at_close = k >= end
             let blank = (
@@ -748,12 +879,15 @@ struct Lexer:
             if at_close:
                 break
             while k < end and self.text[k] != "\n":
+                invariant ls <= k <= end
                 k += 1
             ls = k + 1
         width = max(width, 0)
         if first_dropped:
             var k = 0
             while k < width and self.pos < end and self.peek() == " ":
+                invariant 0 <= k <= width
+                invariant start <= self.pos <= end
                 self.pos += 1
                 k += 1
         return width
@@ -762,15 +896,22 @@ struct Lexer:
     # `"""` string: the text it adds, after moving past it and the next
     # line's indentation.
     fn str_newline(ref self, width: int, end: int) -> str:
+        requires 0 <= width <= end and end <= len(self.text)
+        requires self.pos < len(self.text)
+        ensures self.pos > old(self.pos)
+        let start = self.pos
         var joined = false
-        if self.peek() == "\\":
+        if not self.done() and self.peek() == "\\":
             joined = true
             self.pos += 1
-        if self.peek() == "\r":
+        if not self.done() and self.peek() == "\r":
             self.pos += 1
-        self.pos += 1
+        if not self.done():
+            self.pos += 1
         var k = 0
         while k < width and self.pos < end and self.peek() == " ":
+            invariant 0 <= k <= width
+            invariant start < self.pos <= len(self.text)
             self.pos += 1
             k += 1
         return "" if joined else "\n"
@@ -785,13 +926,17 @@ struct Lexer:
         return self.at(i) == "\n"
 
     fn string(ref self):
+        requires self.pos < len(self.text)
+        ensures self.pos > old(self.pos)
         let lo = self.pos
         let q = self.peek()
         let triple = self.peek2() == q and self.at(self.pos + 2) == q
-        self.pos += 3 if triple else 1
+        self.pos = min(self.pos + (3 if triple else 1), len(self.text))
         let (end, close, width) = self.open_str(lo, q, triple, false)
         var out = ""
         while self.pos < end:
+            invariant 0 <= self.pos <= len(self.text)
+            decreases end - self.pos
             if triple and self.at_str_newline():
                 out += self.str_newline(width, end)
                 continue
@@ -801,18 +946,22 @@ struct Lexer:
                 continue
             let ch = self.char_here()
             out += ch
-            self.pos += len(ch)
+            self.pos = min(self.pos + max(len(ch), 1), len(self.text))
         self.pos = min(end + close, len(self.text))
         self.push(Tok.Str(out), lo, self.pos)
 
     fn fstring(ref self, lo: int):
+        requires 0 <= lo <= self.pos
+        ensures self.pos >= old(self.pos)
         let q = self.peek()
         let triple = self.peek2() == q and self.at(self.pos + 2) == q
-        self.pos += 3 if triple else 1
+        self.pos = min(self.pos + (3 if triple else 1), len(self.text))
         let (end, close, width) = self.open_str(lo, q, triple, true)
         var parts: [FPart] = []
         var lit = ""
         while self.pos < end:
+            invariant 0 <= self.pos <= len(self.text)
+            decreases end - self.pos
             if triple and self.at_str_newline():
                 lit += self.str_newline(width, end)
                 continue
@@ -824,7 +973,7 @@ struct Lexer:
                 continue
             if (c == "{" or c == "}") and c2 == c:
                 lit += c
-                self.pos += 2
+                self.pos = min(self.pos + 2, len(self.text))
                 continue
             if c == "}":
                 self.error(
@@ -840,7 +989,7 @@ struct Lexer:
             if c != "{":
                 let ch = self.char_here()
                 lit += ch
-                self.pos += len(ch)
+                self.pos = min(self.pos + max(len(ch), 1), len(self.text))
                 continue
             # `{expr}` or `{expr:spec}`
             if lit != "":
@@ -852,6 +1001,9 @@ struct Lexer:
             var colon = -1
             var closed = false
             while self.pos < end and self.peek() != "\n":
+                invariant es <= self.pos <= end
+                invariant 0 <= depth <= 1000000
+                invariant colon == -1 or (es <= colon < self.pos)
                 let ch = self.peek()
                 if ch == "\"" or ch == "'":
                     # a string inside the expression: `{d["k"]}`
@@ -861,20 +1013,21 @@ struct Lexer:
                         continue
                     break
                 if ch == "(" or ch == "[" or ch == "{":
-                    depth += 1
+                    if depth < 1000000:
+                        depth += 1
                 elif ch == "}" and depth <= 0:
                     closed = true
                     break
-                elif ch == ")" or ch == "]" or ch == "}":
+                elif (ch == ")" or ch == "]" or ch == "}") and depth > 0:
                     depth -= 1
                 elif ch == ":" and depth == 0 and colon < 0:
                     colon = self.pos
                 self.pos += 1
             let ee = colon if colon >= 0 else self.pos
-            let src = self.text[es:ee]
+            let src = self.slice_str(es, ee)
             var spec: Option[str] = None
             if colon >= 0:
-                spec = Some(self.text[colon + 1:self.pos])
+                spec = Some(self.slice_str(colon + 1, self.pos))
             if not closed:
                 # an unterminated f-string was reported already
                 if close == 0:
@@ -889,10 +1042,11 @@ struct Lexer:
                 )
                 # the rest of the line is part of the broken field
                 while self.pos < end and self.peek() != "\n":
+                    invariant es <= self.pos <= len(self.text)
                     self.pos += 1
                 # parsing what there is would only add errors
                 continue
-            self.pos += 1
+            self.pos = min(self.pos + 1, len(self.text))
             if src.strip() == "":
                 self.error(
                     "E0111",
@@ -909,23 +1063,34 @@ struct Lexer:
         self.push(Tok.FStr(parts), lo, self.pos)
 
     fn punct(ref self):
+        requires self.pos < len(self.text)
+        ensures self.pos > old(self.pos)
         let lo = self.pos
         let c = self.peek()
         let two = c + self.peek2()
         let three = two + self.at(self.pos + 2)
         if three == "..=" or three == "<<=" or three == ">>=":
-            self.op(self.singles[three], 3)
-            return
+            match self.singles.get(three):
+                case Some(t):
+                    self.op(t, 3)
+                    return
+                case None:
+                    pass
         match two:
             case ".." | "->" | "==" | "!=" | "<=" | ">=" | "<<" | ">>" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=":
-                self.op(self.singles[two], 2)
-                return
+                match self.singles.get(two):
+                    case Some(t):
+                        self.op(t, 2)
+                        return
+                    case None:
+                        pass
             case "//":
+                let hi = min(lo + 2, len(self.text))
                 let d = self.error_fix(
                     "E0105",
                     "`//` is not an operator in brine",
                     lo,
-                    lo + 2,
+                    hi,
                     "use `/`",
                     "/",
                     "replace with `/`"
@@ -938,12 +1103,13 @@ struct Lexer:
                 self.op(Tok.Slash, 2)
                 return
             case "&&":
+                let hi = min(lo + 2, len(self.text))
                 self.diags.push(
                     self.error_fix(
                         "E0105",
                         "`&&` is not an operator in brine",
                         lo,
-                        lo + 2,
+                        hi,
                         "use `and`",
                         "and",
                         "replace with `and`"
@@ -952,12 +1118,13 @@ struct Lexer:
                 self.op(Tok.Keyword(Kw.And), 2)
                 return
             case "||":
+                let hi = min(lo + 2, len(self.text))
                 self.diags.push(
                     self.error_fix(
                         "E0105",
                         "`||` is not an operator in brine",
                         lo,
-                        lo + 2,
+                        hi,
                         "use `or`",
                         "or",
                         "replace with `or`"
@@ -966,12 +1133,13 @@ struct Lexer:
                 self.op(Tok.Keyword(Kw.Or), 2)
                 return
             case "++" | "--":
+                let hi = min(lo + 2, len(self.text))
                 let fix = "+= 1" if c == "+" else "-= 1"
                 self.error(
                     "E0105",
                     "brine has no increment/decrement operators",
                     lo,
-                    lo + 2,
+                    hi,
                     "not supported",
                     f"write `x {fix}` instead"
                 )
@@ -984,12 +1152,13 @@ struct Lexer:
                 self.op(t, 1)
             case None:
                 if c == "!":
+                    let hi = min(lo + 1, len(self.text))
                     self.diags.push(
                         self.error_fix(
                             "E0105",
                             "`!` is not an operator in brine",
                             lo,
-                            lo + 1,
+                            hi,
                             "use `not`",
                             "not ",
                             "replace with `not`"
@@ -997,58 +1166,65 @@ struct Lexer:
                     )
                     self.op(Tok.Keyword(Kw.Not), 1)
                 elif c == ";":
+                    let hi = min(lo + 1, len(self.text))
                     self.diags.push(
                         self.error_fix(
                             "E0106",
                             "semicolons are not used in brine",
                             lo,
-                            lo + 1,
+                            hi,
                             "remove this",
                             "",
                             "remove the semicolon"
                         )
                     )
-                    self.pos += 1
+                    self.pos = hi
                 else:
                     let ch = self.char_here()
+                    let hi = min(lo + max(len(ch), 1), len(self.text))
                     self.error(
                         "E0101",
                         f"unexpected character `{ch}`",
                         lo,
-                        lo + len(ch),
+                        hi,
                         "not valid here",
                         ""
                     )
-                    self.pos += len(ch)
+                    self.pos = hi
 
     # push an operator `n` bytes long, tracking bracket depth (newlines inside brackets don't count)
     fn op(ref self, t: Tok, n: int):
+        requires 1 <= n <= 4
+        ensures self.pos > old(self.pos) or self.pos == len(self.text)
         match t:
             case Tok.LParen | Tok.LBracket | Tok.LBrace:
-                self.depth += 1
+                if self.depth < 1000000:
+                    self.depth += 1
             case Tok.RParen | Tok.RBracket | Tok.RBrace:
                 self.depth = max(self.depth - 1, 0)
             case _:
                 pass
         let lo = self.pos
-        self.pos += n
+        self.pos = min(self.pos + n, len(self.text))
         self.push(t, lo, self.pos)
 
 # Lex `text`, the contents of file number `file`. `base` is added to every
 # offset (for f-string expressions); `layout` turns on NEWLINE/INDENT/DEDENT tokens.
 fn lex(text: str, file: int, base: int, keep_comments: bool, layout: bool) -> ([Token], [Diag]):
+    ensures len(result.0) >= 1
     var keywords: {str: Kw} = {}
     for name, k in keyword_list():
         keywords[name] = k
     var singles: {str: Tok} = {}
     for p, t in punct_list():
         singles[p] = t
+    let safe_base = max(0, min(base, 1000000000))
     var lx = Lexer(
         text=text,
         bytes=text.bytes(),
         pos=0,
         file=file,
-        base=base,
+        base=safe_base,
         toks=[],
         diags=[],
         indents=[0],

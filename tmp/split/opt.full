@@ -1,0 +1,460 @@
+# Optimizations on the IR for the native backend (x64.br). The C backend
+# doesn't need them: the C compiler does the same and more.
+#
+# The lowering keeps every local variable in a stack slot and reads and writes
+# it through its address. `promote` moves the slots that are only read and
+# written whole (their address goes nowhere else) into vregs, so the register
+# allocator can keep them in registers, and then removes the copies that this
+# leaves behind.
+
+from ir import K, Op, Inst, Func
+
+# The vregs that only ever hold the address of one slot: slot by vreg, -1 for
+# the others.
+fn slot_vregs(f: Func) -> [int]:
+    let nv = len(f.vk)
+    var slot = [-1] * nv
+    var ndef = [0] * nv
+    for x in f.code:
+        if x.d >= 0:
+            ndef[x.d] += 1
+            if x.op == Op.SlotAddr:
+                slot[x.d] = x.a
+    # the second copy of a twin loop sets its pointers again: `p = mov q`
+    # with p and q addresses of the same slot
+    for x in f.code:
+        if same_slot(x, slot):
+            ndef[x.d] -= 1
+    for v in 0..nv:
+        if ndef[v] != 1 or v < f.nparams:
+            slot[v] = -1
+    return slot
+
+fn same_slot(x: Inst, slot: [int]) -> bool:
+    return x.op == Op.Mov and slot[x.d] >= 0 and slot[x.a] == slot[x.d]
+
+# Every vreg an instruction reads.
+fn reads(x: Inst, nv: int) -> [int]:
+    var r: [int] = []
+    if x.op == Op.Const or x.op == Op.FConst or x.op == Op.SlotAddr or x.op == Op.Global:
+        return r
+    if x.op == Op.Label or x.op == Op.Jmp or x.op == Op.Line or x.op == Op.Unreachable:
+        return r
+    if x.op == Op.Switch:
+        return [x.a]
+    # (a call's b is a flag, not a vreg)
+    if x.op == Op.Call:
+        return x.args
+    if x.a >= 0 and x.a < nv:
+        r.push(x.a)
+    if x.b >= 0 and x.b < nv:
+        r.push(x.b)
+    # c is a vreg only for these (elsewhere it is an immediate or unused)
+    if (x.op == Op.AddO or x.op == Op.SubO or x.op == Op.MulO or x.op == Op.IdxChk) and x.c >= 0:
+        r.push(x.c)
+    if x.op == Op.Call or x.op == Op.CallInd:
+        r.extend(x.args)
+    return r
+
+# Which slots can live in a vreg, and the kind they hold (K.I64 when not).
+fn promotable(f: Func, slot: [int]) -> ([bool], [K]):
+    let ns = len(f.slots)
+    let nv = len(f.vk)
+    var ok = [true] * ns
+    var seen = [false] * ns
+    var kind = [K.I64] * ns
+    for x in f.code:
+        if x.op == Op.SlotAddr or same_slot(x, slot):
+            continue
+        # a slot address used as anything but the address of a whole load or store
+        var addr = -1
+        var k = K.I64
+        if x.op == Op.Load and x.n == 0 and slot[x.a] >= 0:
+            addr = x.a
+            k = f.vk[x.d]
+        elif x.op == Op.Store and x.n == 0 and slot[x.a] >= 0 and slot[x.b] < 0:
+            addr = x.a
+            k = f.vk[x.b]
+        for v in reads(x, nv):
+            if v != addr and slot[v] >= 0:
+                ok[slot[v]] = false
+        if addr >= 0:
+            let s = slot[addr]
+            if k.is_wide():
+                ok[s] = false
+            elif not seen[s]:
+                seen[s] = true
+                kind[s] = k
+            elif kind[s] != k:
+                ok[s] = false
+    for s in 0..ns:
+        if not seen[s]:
+            ok[s] = false
+    return (ok, kind)
+
+fn arith(op: Op) -> bool:
+    match op:
+        case Op.Add | Op.Sub | Op.Mul | Op.And | Op.Or | Op.Xor | Op.Shl | Op.Shr:
+            return true
+        case Op.AddO | Op.SubO | Op.MulO:
+            return true
+        case _:
+            return false
+
+fn mov(d: int, a: int) -> Inst:
+    return Inst(op=Op.Mov, d=d, a=a, b=-1, c=-1, n=0, s="", args=[])
+
+fn promote(f: Func) -> Func:
+    let slot = slot_vregs(f)
+    let (ok, kind) = promotable(f, slot)
+    var g = f
+    var home = [-1] * len(f.slots)
+    for s in 0..len(f.slots):
+        if ok[s]:
+            g.vk.push(kind[s])
+            home[s] = len(g.vk) - 1
+    var code: [Inst] = []
+    for x in f.code:
+        if x.op == Op.SlotAddr and slot[x.d] >= 0 and ok[x.a]:
+            continue
+        if same_slot(x, slot) and ok[slot[x.d]]:
+            continue
+        if x.op == Op.Load and x.n == 0 and slot[x.a] >= 0 and ok[slot[x.a]]:
+            code.push(mov(x.d, home[slot[x.a]]))
+        elif x.op == Op.Store and x.n == 0 and slot[x.a] >= 0 and ok[slot[x.a]]:
+            code.push(mov(home[slot[x.a]], x.b))
+        else:
+            code.push(x)
+    g.code = code
+    return forward(g)
+
+# Removes the copies `d = v` with d read once, later in the same block: the
+# reader reads v itself if v doesn't change in between. And `d = t` where t is
+# made just before and read only there: t's instruction writes d directly.
+fn forward(f: Func) -> Func:
+    let nv = len(f.vk)
+    var ndef = [0] * nv
+    var nuse = [0] * nv
+    for i in 0..f.nparams:
+        ndef[i] = 1
+    for x in f.code:
+        if x.d >= 0:
+            ndef[x.d] += 1
+        for v in reads(x, nv):
+            nuse[v] += 1
+    var code = f.code
+    var dead = [false] * len(code)
+    let n = len(code)
+    for i in 0..n:
+        let x = code[i]
+        if x.op != Op.Mov or ndef[x.d] != 1 or nuse[x.d] != 1:
+            continue
+        # the reader, in the same block, with v unchanged until it
+        let d = x.d
+        let v = x.a
+        var j = i + 1
+        var found = -1
+        while j < n:
+            let y = code[j]
+            if (
+                y.op == Op.Label
+                or y.op == Op.Jmp
+                or y.op == Op.Br
+                or y.op == Op.BrNot
+                or y.op == Op.Ret
+            ):
+                if y.a == d and (y.op == Op.Br or y.op == Op.BrNot or y.op == Op.Ret):
+                    found = j
+                break
+            if y.op == Op.Unreachable:
+                break
+            if d in reads(y, nv):
+                found = j
+                break
+            if y.d == v:
+                break
+            j += 1
+        if found < 0:
+            continue
+        var y = code[found]
+        if y.d == v and y.op != Op.Mov and not arith(y.op):
+            continue
+        if y.a == d:
+            y.a = v
+        if y.b == d:
+            y.b = v
+        if (
+            (y.op == Op.AddO or y.op == Op.SubO or y.op == Op.MulO or y.op == Op.IdxChk)
+            and y.c == d
+        ):
+            y.c = v
+        if y.op == Op.Call or y.op == Op.CallInd:
+            for k in 0..len(y.args):
+                if y.args[k] == d:
+                    y.args[k] = v
+        code[found] = y
+        dead[i] = true
+    # `t = ...; d = t` with t read only by the copy, and d not read or written
+    # in between: the first writes d
+    for i in 0..n:
+        let x = code[i]
+        if dead[i] or x.op != Op.Mov or ndef[x.a] != 1 or nuse[x.a] != 1 or x.a < f.nparams:
+            continue
+        let t = x.a
+        let d = x.d
+        if f.vk[t] != f.vk[d]:
+            continue
+        var j = i - 1
+        while j >= 0 and dead[j]:
+            j -= 1
+        if j < 0 or code[j].d != t:
+            continue
+        let op = code[j].op
+        if op == Op.Call or op == Op.CallInd or op == Op.Label:
+            continue
+        # `d = d op x`: only where x64.br reads the operands before writing d
+        if d in reads(code[j], nv) and not arith(op):
+            continue
+        code[j].d = d
+        dead[i] = true
+    var out: [Inst] = []
+    for i in 0..n:
+        if not dead[i]:
+            out.push(code[i])
+    var g = f
+    g.code = out
+    return g
+
+# ================================================================ jump tables
+# `match x:` on integers or enum variants lowers to a chain of tests, `x == k0
+# or go to next0, body0; next0: x == k1 or go to next1, body1; ...`, which
+# native code would go through one by one. A chain of at least SW_MIN tests
+# of the same value on dense constants gets a `Switch` in front of it that
+# jumps straight to the body of the first test the value passes, or to where
+# the chain stops. The tests stay, for a guard that fails (it goes to the
+# next test as before) and for the values the table sends to the end.
+const SW_MIN = 4
+
+# One test of a chain starting at i: the value tested (a vreg, or `Load`
+# number `lv` re-reading the same place), the constant, where it goes when
+# the test fails, and where its body starts.
+struct SwTest:
+    key: int
+    lv: int
+    k: int
+    fail: int
+    body: int
+
+fn sw_kind(k: K) -> bool:
+    match k:
+        case K.I8 | K.I16 | K.I32 | K.I64 | K.U8 | K.U16 | K.U32:
+            return true
+        case _:
+            return false
+
+fn sw_test(f: Func, i0: int, ndef: [int]) -> Option[SwTest]:
+    let n = len(f.code)
+    var i = i0
+    while i < n and f.code[i].op == Op.Line:
+        i += 1
+    var lv = -1
+    if i < n and f.code[i].op == Op.Load:
+        lv = i
+        i += 1
+    if i + 2 >= n:
+        return None
+    let c = f.code[i]
+    let e = f.code[i + 1]
+    let b = f.code[i + 2]
+    if c.op != Op.Const or e.op != Op.Eq or b.op != Op.BrNot or b.a != e.d or e.b != c.d:
+        return None
+    if ndef[c.d] != 1 or ndef[e.d] != 1 or not sw_kind(f.vk[e.a]):
+        return None
+    if lv >= 0 and f.code[lv].d != e.a:
+        return None
+    if c.n < -(1 << 30) or c.n > (1 << 30):
+        return None
+    return Some(SwTest(key=e.a, lv=lv, k=c.n, fail=b.n, body=i + 3))
+
+# Do two tests read the same value: one vreg, or the same load of a pointer
+# that doesn't change in between?
+fn sw_same(f: Func, a: SwTest, b: SwTest) -> bool:
+    if a.lv < 0 or b.lv < 0:
+        return a.lv < 0 and b.lv < 0 and a.key == b.key
+    let x = f.code[a.lv]
+    let y = f.code[b.lv]
+    return x.a == y.a and x.n == y.n and f.vk[x.d] == f.vk[y.d]
+
+fn switches(f: Func) -> Func:
+    let n = len(f.code)
+    let nv = len(f.vk)
+    var ndef = [0] * nv
+    for x in f.code:
+        if x.d >= 0:
+            ndef[x.d] += 1
+    var lat = [-1] * f.nlabels
+    for i in 0..n:
+        if f.code[i].op == Op.Label:
+            lat[f.code[i].n] = i
+    # the tests that start a chain, and the label to put at each body
+    var before: {int: Inst} = {}
+    var body_label: {int: int} = {}
+    var seen: {int: bool} = {}
+    var nl = f.nlabels
+    for i in 0..n:
+        if i in seen:
+            continue
+        match sw_test(f, i, ndef):
+            case Some(t0):
+                var chain = [t0]
+                var at = i
+                while true:
+                    let last = chain[len(chain) - 1]
+                    let l = lat[last.fail]
+                    if l < 0 or l <= at:
+                        break
+                    match sw_test(f, l + 1, ndef):
+                        case Some(t):
+                            if not sw_same(f, t0, t):
+                                break
+                            seen[l + 1] = true
+                            chain.push(t)
+                            at = l
+                        case None:
+                            break
+                if len(chain) < SW_MIN:
+                    continue
+                var lo = chain[0].k
+                var hi = lo
+                for t in chain:
+                    lo = min(lo, t.k)
+                    hi = max(hi, t.k)
+                let span = hi - lo + 1
+                if span > 3 * len(chain) or span > 4096:
+                    continue
+                let dflt = chain[len(chain) - 1].fail
+                var table = [dflt] * span
+                var set = [false] * span
+                for t in chain:
+                    if not set[t.k - lo]:
+                        set[t.k - lo] = true
+                        if t.body in body_label:
+                            table[t.k - lo] = body_label[t.body]
+                        else:
+                            table[t.k - lo] = nl
+                            body_label[t.body] = nl
+                            nl += 1
+                var args = [dflt]
+                args.extend(table)
+                # in front of the first test's constant (after its load)
+                var pos = i
+                while f.code[pos].op == Op.Line or f.code[pos].op == Op.Load:
+                    pos += 1
+                before[pos] = Inst(op=Op.Switch, d=-1, a=t0.key, b=-1, c=-1, n=lo, s="", args=args)
+            case None:
+                pass
+    if len(before) == 0:
+        return f
+    var out: [Inst] = []
+    for i in 0..n:
+        # (a body can start with a switch of its own)
+        match body_label.get(i):
+            case Some(l):
+                out.push(Inst(op=Op.Label, d=-1, a=-1, b=-1, c=-1, n=l, s="", args=[]))
+            case None:
+                pass
+        match before.get(i):
+            case Some(x):
+                out.push(x)
+            case None:
+                pass
+        out.push(f.code[i])
+    var g = f
+    g.code = out
+    g.nlabels = nl
+    return g
+
+# ================================================================ inlining
+# Small functions that call nothing are copied into their callers (native
+# code, not debug builds): the calls of float code made of little helpers
+# (`fmin`, a dot product) cost more than the helpers do.
+const INLINE_MAX = 40
+
+fn inlinable(f: Func) -> bool:
+    if len(f.code) > INLINE_MAX or f.public:
+        return false
+    for x in f.code:
+        if x.op == Op.Call or x.op == Op.CallInd or x.op == Op.Switch:
+            return false
+    return true
+
+fn inline_small(fs: [Func]) -> [Func]:
+    var small: {str: int} = {}
+    for i, f in enumerate(fs):
+        if inlinable(f):
+            small[f.name] = i
+    if len(small) == 0:
+        return fs
+    var out: [Func] = []
+    for f in fs:
+        if not any(x.op == Op.Call and x.b == 0 and x.s in small for x in f.code):
+            out.push(f)
+            continue
+        var g = f
+        var code: [Inst] = []
+        for x in f.code:
+            if x.op == Op.Call and x.b == 0 and x.s in small:
+                let c = fs[small[x.s]]
+                if len(x.args) == c.nparams and c.name != f.name:
+                    inline_call(ref g, ref code, x, c)
+                    continue
+            code.push(x)
+        g.code = code
+        out.push(g)
+    return out
+
+# Appends a copy of `c`'s body for `call` to `code`, with c's vregs, labels
+# and slots after g's.
+fn inline_call(ref g: Func, ref code: [Inst], call: Inst, c: Func):
+    let vb = len(g.vk)
+    g.vk.extend(c.vk)
+    let lb = g.nlabels
+    let end = lb + c.nlabels
+    g.nlabels = end + 1
+    let sb = len(g.slots)
+    g.slots.extend(c.slots)
+    for i in 0..c.nparams:
+        code.push(Inst(op=Op.Mov, d=vb + i, a=call.args[i], b=-1, c=-1, n=0, s="", args=[]))
+    for x in c.code:
+        var y = x
+        if y.d >= 0:
+            y.d += vb
+        match y.op:
+            case Op.Const | Op.FConst | Op.Global | Op.Unreachable:
+                pass
+            case Op.Line:
+                continue
+            case Op.SlotAddr:
+                y.a += sb
+            case Op.Label | Op.Jmp:
+                y.n += lb
+            case Op.Br | Op.BrNot:
+                y.a += vb
+                y.n += lb
+            case Op.Ret:
+                if y.a >= 0 and call.d >= 0:
+                    code.push(Inst(op=Op.Mov, d=call.d, a=y.a + vb, b=-1, c=-1, n=0, s="", args=[]))
+                code.push(Inst(op=Op.Jmp, d=-1, a=-1, b=-1, c=-1, n=end, s="", args=[]))
+                continue
+            case _:
+                if y.a >= 0:
+                    y.a += vb
+                if y.b >= 0:
+                    y.b += vb
+                if (
+                    (y.op == Op.AddO or y.op == Op.SubO or y.op == Op.MulO or y.op == Op.IdxChk)
+                    and y.c >= 0
+                ):
+                    y.c += vb
+        code.push(y)
+    code.push(Inst(op=Op.Label, d=-1, a=-1, b=-1, c=-1, n=end, s="", args=[]))

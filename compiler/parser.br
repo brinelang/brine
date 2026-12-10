@@ -6,7 +6,7 @@ from lexer import Tok, Kw, Token, FPart, lex, describe, kw_name
 from ast import TypeExpr, BinOp, CmpOp, UnOp, FSeg, Arg, CompKind, Comp, Unpack, Expr, ExprKind, mk
 from ast import LetPat, Pattern, PatKind, Case, ContractKind, Stmt, StmtKind, Block, stmt, pattern
 from types import I128_MAX
-from ast import Param, FnDecl, FieldDecl, StructDecl, VariantDecl, EnumDecl, ConstDecl, Import, Module
+from ast import Param, FnDecl, FieldDecl, StructDecl, VariantDecl, EnumDecl, TypeAlias, ConstDecl, Import, Module
 from ast import RuleInfo, EffectsLine
 
 fn is_int(t: Tok) -> bool:
@@ -176,6 +176,8 @@ struct Parser:
                     self.bump()
 
     fn end_stmt(ref self) -> Result[(), ()]:
+        if self.pos > 0 and self.toks[self.pos - 1].tok == Tok.Dedent:
+            return Ok(())
         match self.peek():
             case Tok.Newline:
                 self.bump()
@@ -199,6 +201,7 @@ struct Parser:
             fns=[],
             structs=[],
             enums=[],
+            aliases=[],
             consts=[],
             tests=[]
         )
@@ -215,7 +218,10 @@ struct Parser:
     fn item(ref self, ref m: Module) -> Result[(), ()]:
         match self.peek():
             case Tok.Keyword(Kw.Fn):
-                m.fns.push(self.fn_decl(None)?)
+                m.fns.push(self.fn_decl(None, false)?)
+            case Tok.Ident(s) if s == "export" and self.peek_at(1) == Tok.Keyword(Kw.Fn):
+                self.bump()
+                m.fns.push(self.fn_decl(None, true)?)
             case Tok.Keyword(Kw.Struct):
                 self.struct_decl(ref m)?
             case Tok.Keyword(Kw.Enum):
@@ -257,6 +263,8 @@ struct Parser:
                 return Err(())
             case Tok.Ident(s) if s == "from":
                 m.imports.push(self.from_import()?)
+            case Tok.Ident(s) if s == "type":
+                m.aliases.push(self.type_alias()?)
             case t:
                 let d = self.error_here(
                     "E0110",
@@ -313,6 +321,16 @@ struct Parser:
         self.end_stmt()?
         return Ok(Import(path=path, alias="", names=names, span=span))
 
+    fn type_alias(ref self) -> Result[TypeAlias, ()]:
+        let start = self.bump()
+        let (name, _) = self.expect_ident("type alias name")?
+        let tparams = self.tparams()?
+        self.expect(Tok.Assign, "`=`")?
+        let ty = self.type_expr()?
+        let span = start.to(self.prev_span())
+        self.end_stmt()?
+        return Ok(TypeAlias(name=name, span=span, tparams=tparams, ty=ty))
+
     fn const_decl(ref self) -> Result[ConstDecl, ()]:
         let start = self.bump()
         let (name, _) = self.expect_ident("constant name")?
@@ -335,7 +353,7 @@ struct Parser:
     ) -> Result[(), ()]:
         match self.peek():
             case Tok.Keyword(Kw.Fn):
-                m.fns.push(self.fn_decl(Some(owner))?)
+                m.fns.push(self.fn_decl(Some(owner), false)?)
             # `invariant: int` is a field
             case Tok.Keyword(Kw.Invariant) if self.peek_at(1) != Tok.Colon:
                 self.bump()
@@ -350,7 +368,10 @@ struct Parser:
                 let (fname, fspan) = self.field_name("field name", false)?
                 self.expect(Tok.Colon, "`:` and a type")?
                 let ty = self.type_expr()?
-                fields.push(FieldDecl(name=fname, span=fspan, ty=ty))
+                var def: Option[Expr] = None
+                if self.eat(Tok.Assign):
+                    def = Some(self.expr()?)
+                fields.push(FieldDecl(name=fname, span=fspan, ty=ty, default=def))
                 self.end_stmt()?
         return Ok(())
 
@@ -395,7 +416,7 @@ struct Parser:
     ) -> Result[(), ()]:
         match self.peek():
             case Tok.Keyword(Kw.Fn):
-                m.fns.push(self.fn_decl(Some(owner))?)
+                m.fns.push(self.fn_decl(Some(owner), false)?)
             case Tok.Keyword(Kw.Pass):
                 self.bump()
                 self.end_stmt()?
@@ -419,7 +440,7 @@ struct Parser:
                             return Err(())
                         self.bump()
                         let ty = self.type_expr()?
-                        fields.push(FieldDecl(name=fname, span=fspan, ty=ty))
+                        fields.push(FieldDecl(name=fname, span=fspan, ty=ty, default=None))
                         if not self.eat(Tok.Comma):
                             break
                     self.expect(Tok.RParen, "`)`")?
@@ -454,6 +475,7 @@ struct Parser:
     fn params(ref self, method: bool) -> Result[[Param], ()]:
         self.expect(Tok.LParen, "`(`")?
         var ps: [Param] = []
+        var saw_default = false
         while not self.at(Tok.RParen):
             let mut_span = self.span()
             let by_ref = self.eat_kw(Kw.Ref)
@@ -466,7 +488,8 @@ struct Parser:
                 ).label(mut_span.to(span), "`mut self` would only change a copy")
                 self.diags.push(d.fix(mut_span, "ref", "replace with `ref`"))
             var ty: Option[TypeExpr] = None
-            if not (name == "self" and len(ps) == 0 and method):
+            let is_self = name == "self" and len(ps) == 0 and method
+            if not is_self:
                 if not self.at(Tok.Colon):
                     let d = self.error_here(
                         "E0110",
@@ -477,7 +500,27 @@ struct Parser:
                     return Err(())
                 self.bump()
                 ty = Some(self.type_expr()?)
-            ps.push(Param(name=name, span=span, ty=ty, by_ref=by_ref, mutable=mutable))
+            var def: Option[Expr] = None
+            if self.eat(Tok.Assign):
+                let e = self.expr()?
+                if by_ref or is_self:
+                    self.diags.push(
+                        diag.error(
+                            "E0402",
+                            f"parameter `{name}` cannot have a default value"
+                        ).label(e.span, "remove this default")
+                    )
+                else:
+                    def = Some(e)
+                    saw_default = true
+            elif saw_default:
+                self.diags.push(
+                    diag.error(
+                        "E0110",
+                        f"parameter `{name}` has no default value after a parameter with a default"
+                    ).label(span, "move required parameters before parameters with defaults")
+                )
+            ps.push(Param(name=name, span=span, ty=ty, by_ref=by_ref, mutable=mutable, default=def))
             if not self.eat(Tok.Comma):
                 break
         self.expect(Tok.RParen, "`)`")?
@@ -488,7 +531,7 @@ struct Parser:
             return Ok(Some(self.type_expr()?))
         return Ok(None)
 
-    fn fn_decl(ref self, method_of: Option[str]) -> Result[FnDecl, ()]:
+    fn fn_decl(ref self, method_of: Option[str], is_export: bool) -> Result[FnDecl, ()]:
         let start = self.bump()
         let (name, name_span) = self.expect_ident("function name")?
         let tparams = self.tparams()?
@@ -496,14 +539,23 @@ struct Parser:
         let ret = self.ret_type()?
         let sig_span = start.to(self.prev_span())
         self.expect(Tok.Colon, "`:`")?
-        let (body, contracts) = self.block([ContractKind.Requires, ContractKind.Ensures])?
+        let (body, contracts) = self.block(
+            [ContractKind.Requires, ContractKind.Ensures, ContractKind.Decreases]
+        )?
         var pre: [Expr] = []
         var post: [Expr] = []
+        var dec: [Expr] = []
         for k, e in contracts:
             if k == ContractKind.Requires:
                 pre.push(e)
-            else:
+            elif k == ContractKind.Ensures:
                 post.push(e)
+            else:
+                match e.kind:
+                    case ExprKind.Tuple(es):
+                        dec.extend(es)
+                    case _:
+                        dec.push(e)
         return Ok(
             FnDecl(
                 name=name,
@@ -512,9 +564,11 @@ struct Parser:
                 ret=ret,
                 requires=pre,
                 ensures=post,
+                decreases=dec,
                 body=body,
                 span=sig_span,
                 is_extern=false,
+                is_export=is_export,
                 method_of=method_of,
                 tparams=tparams,
                 test_name=None,
@@ -545,9 +599,11 @@ struct Parser:
                 ret=ret,
                 requires=[],
                 ensures=[],
+                decreases=[],
                 body=empty_block(),
                 span=span,
                 is_extern=true,
+                is_export=false,
                 method_of=None,
                 tparams=[],
                 test_name=None,
@@ -580,9 +636,11 @@ struct Parser:
                 ret=None,
                 requires=[],
                 ensures=[],
+                decreases=[],
                 body=body,
                 span=span,
                 is_extern=false,
+                is_export=false,
                 method_of=None,
                 tparams=[],
                 test_name=Some(name),
@@ -619,7 +677,9 @@ struct Parser:
                     return Err(())
                 self.bump()
                 let ty = self.type_expr()?
-                params.push(Param(name=pn, span=ps, ty=Some(ty), by_ref=false, mutable=false))
+                params.push(
+                    Param(name=pn, span=ps, ty=Some(ty), by_ref=false, mutable=false, default=None)
+                )
                 if not self.eat(Tok.Comma):
                     break
         let span = start.to(self.prev_span())
@@ -682,9 +742,11 @@ struct Parser:
                 ret=None,
                 requires=[e for _, e in contracts],
                 ensures=[],
+                decreases=[],
                 body=body,
                 span=span,
                 is_extern=false,
+                is_export=false,
                 method_of=None,
                 tparams=[],
                 test_name=Some(name),
@@ -841,11 +903,11 @@ struct Parser:
                     if leading and k in allow:
                         contracts.push((k, e))
                     else:
-                        let where = (
-                            "at the start of a `while` or `for` loop body, or in a `struct`"
-                            if k == ContractKind.Invariant
-                            else "at the start of a function body"
-                        )
+                        var where = "at the start of a function body"
+                        if k == ContractKind.Invariant:
+                            where = "at the start of a `while` or `for` loop body, or in a `struct`"
+                        elif k == ContractKind.Decreases:
+                            where = "at the start of a function or `while` loop body"
                         let d = diag.error(
                             "E0112",
                             f"`{k.keyword()}` is only allowed {where}"
@@ -867,19 +929,117 @@ struct Parser:
                 return self.if_stmt()
             case Tok.Keyword(Kw.While):
                 self.bump()
+                if self.eat_kw(Kw.Let):
+                    let pat = self.pattern()?
+                    self.expect(Tok.Assign, "`=`")?
+                    let scrut = self.expr()?
+                    self.expect(Tok.Colon, "`:`")?
+                    let (body, cs) = self.block([ContractKind.Invariant, ContractKind.Decreases])?
+                    var invs: [Expr] = []
+                    var decs: [Expr] = []
+                    for k, e in cs:
+                        if k == ContractKind.Invariant:
+                            invs.push(e)
+                        else:
+                            match e.kind:
+                                case ExprKind.Tuple(es):
+                                    decs.extend(es)
+                                case _:
+                                    decs.push(e)
+                    let brk = Block(stmts=[stmt(StmtKind.Break, start)], span=start)
+                    let m = stmt(
+                        StmtKind.Match(
+                            scrut,
+                            [
+                                Case(pat=pat, guard=None, body=body, span=pat.span),
+                                Case(
+                                    pat=pattern(PatKind.Wild, start),
+                                    guard=None,
+                                    body=brk,
+                                    span=start
+                                )
+                            ]
+                        ),
+                        start
+                    )
+                    return Ok(
+                        stmt(
+                            StmtKind.While(
+                                mk(ExprKind.Bool(true), start),
+                                invs,
+                                decs,
+                                Block(stmts=[m], span=body.span)
+                            ),
+                            start
+                        )
+                    )
                 let cond = self.expr()?
                 self.expect(Tok.Colon, "`:`")?
-                let (body, invs) = self.block([ContractKind.Invariant])?
-                return Ok(stmt(StmtKind.While(cond, [e for _, e in invs], body), start))
+                let (body, cs) = self.block([ContractKind.Invariant, ContractKind.Decreases])?
+                var invs: [Expr] = []
+                var decs: [Expr] = []
+                for k, e in cs:
+                    if k == ContractKind.Invariant:
+                        invs.push(e)
+                    else:
+                        match e.kind:
+                            case ExprKind.Tuple(es):
+                                decs.extend(es)
+                            case _:
+                                decs.push(e)
+                return Ok(stmt(StmtKind.While(cond, invs, decs, body), start))
             case Tok.Keyword(Kw.For):
                 return self.for_stmt(false)
             case Tok.Keyword(Kw.Match):
                 return self.match_stmt()
+            case Tok.Keyword(Kw.Let) if self.is_let_else():
+                return self.let_else_stmt()
             case Tok.Keyword(Kw.Par) if self.peek_at(1) == Tok.Keyword(Kw.For):
                 self.bump()
                 return self.for_stmt(true)
             case _:
                 return self.simple_stmt()
+
+    fn is_let_else(self) -> bool:
+        var i = self.pos + 1
+        var depth = 0
+        var seen_eq = false
+        while i < len(self.toks):
+            let t = self.toks[i].tok
+            match t:
+                case Tok.LParen | Tok.LBracket | Tok.LBrace:
+                    depth += 1
+                case Tok.RParen | Tok.RBracket | Tok.RBrace:
+                    if depth > 0:
+                        depth -= 1
+                case Tok.Newline | Tok.Dedent | Tok.Eof:
+                    if depth == 0:
+                        return false
+                case Tok.Assign:
+                    if depth == 0:
+                        seen_eq = true
+                case Tok.Keyword(Kw.Else):
+                    if (
+                        depth == 0
+                        and seen_eq
+                        and i + 1 < len(self.toks)
+                        and self.toks[i + 1].tok == Tok.Colon
+                    ):
+                        return true
+                case _:
+                    pass
+            i += 1
+        return false
+
+    fn let_else_stmt(ref self) -> Result[Stmt, ()]:
+        let start = self.bump()
+        let pat = self.pattern()?
+        self.expect(Tok.Assign, "`=`")?
+        let init = self.expr()?
+        self.expect(Tok.Keyword(Kw.Else), "`else`")?
+        self.expect(Tok.Colon, "`:`")?
+        let (els, _) = self.block([])?
+        return Ok(stmt(StmtKind.LetElse(pat, init, els), start.to(els.span)))
 
     # `: type` after a loop variable, if written
     fn loop_var_type(ref self) -> Result[Option[TypeExpr], ()]:
@@ -1004,8 +1164,7 @@ struct Parser:
         let (body, _) = self.block([])?
         return Ok(Case(pat=pat, guard=guard, body=body, span=span))
 
-    fn match_stmt(ref self) -> Result[Stmt, ()]:
-        let start = self.bump()
+    fn match_cases(ref self, start: Span) -> Result[(Expr, [Case]), ()]:
         let scrut = self.expr()?
         self.expect(Tok.Colon, "`:`")?
         self.expect(Tok.Newline, "a new line after `:`")?
@@ -1032,7 +1191,16 @@ struct Parser:
             self.diags.push(
                 diag.error("E0110", "`match` needs at least one `case`").label(start, "no cases")
             )
+        return Ok((scrut, cases))
+
+    fn match_stmt(ref self) -> Result[Stmt, ()]:
+        let start = self.bump()
+        let (scrut, cases) = self.match_cases(start)?
         return Ok(stmt(StmtKind.Match(scrut, cases), start))
+
+    fn match_expr(ref self, start: Span) -> Result[Expr, ()]:
+        let (scrut, cases) = self.match_cases(start)?
+        return Ok(mk(ExprKind.Match(scrut, cases), start.to(self.prev_span())))
 
     fn pattern(ref self) -> Result[Pattern, ()]:
         let first = self.closed_pattern()?
@@ -1146,12 +1314,59 @@ struct Parser:
 
     fn if_stmt(ref self) -> Result[Stmt, ()]:
         let start = self.bump()
+        return self.if_stmt_after_kw(start)
+
+    fn if_stmt_after_kw(ref self, start: Span) -> Result[Stmt, ()]:
+        if self.eat_kw(Kw.Let):
+            let pat = self.pattern()?
+            self.expect(Tok.Assign, "`=`")?
+            let scrut = self.expr()?
+            self.expect(Tok.Colon, "`:`")?
+            let (then, _) = self.block([])?
+            var els = Block(stmts=[stmt(StmtKind.Pass, start)], span=start)
+            self.skip_newlines_before_else()
+            if self.at_kw(Kw.Elif):
+                let es = self.bump()
+                let nested = self.if_stmt_after_kw(es)?
+                els = Block(stmts=[nested], span=nested.span)
+            elif self.at_kw(Kw.Else):
+                let else_span = self.bump()
+                if self.at_kw(Kw.If):
+                    let sp = else_span.to(self.span())
+                    self.diags.push(
+                        diag.error("E0114", "use `elif` instead of `else if`")
+                        .label(sp, "write `elif`")
+                        .fix(sp, "elif", "replace with `elif`")
+                    )
+                    let is_sp = self.bump()
+                    let nested = self.if_stmt_after_kw(is_sp)?
+                    els = Block(stmts=[nested], span=nested.span)
+                else:
+                    self.expect(Tok.Colon, "`:`")?
+                    let (b, _) = self.block([])?
+                    els = b
+            return Ok(
+                stmt(
+                    StmtKind.Match(
+                        scrut,
+                        [
+                            Case(pat=pat, guard=None, body=then, span=pat.span),
+                            Case(pat=pattern(PatKind.Wild, start), guard=None, body=els, span=start)
+                        ]
+                    ),
+                    start
+                )
+            )
         var branches = [self.branch()?]
         var els: Option[Block] = None
         while true:
             self.skip_newlines_before_else()
             if self.at_kw(Kw.Elif):
-                self.bump()
+                let es = self.bump()
+                if self.at_kw(Kw.Let):
+                    let nested = self.if_stmt_after_kw(es)?
+                    els = Some(Block(stmts=[nested], span=nested.span))
+                    break
                 branches.push(self.branch()?)
             elif self.at_kw(Kw.Else):
                 let else_span = self.bump()
@@ -1162,7 +1377,11 @@ struct Parser:
                         .label(sp, "write `elif`")
                         .fix(sp, "elif", "replace with `elif`")
                     )
-                    self.bump()
+                    let is_sp = self.bump()
+                    if self.at_kw(Kw.Let):
+                        let nested = self.if_stmt_after_kw(is_sp)?
+                        els = Some(Block(stmts=[nested], span=nested.span))
+                        break
                     branches.push(self.branch()?)
                     continue
                 self.expect(Tok.Colon, "`:`")?
@@ -1248,6 +1467,10 @@ struct Parser:
             case Tok.Keyword(Kw.Invariant):
                 self.bump()
                 return Ok(StmtKind.Contract(ContractKind.Invariant, self.expr()?))
+            case Tok.Ident(s) if s == "decreases" and self.is_decreases_stmt():
+                self.bump()
+                let first = self.expr()?
+                return Ok(StmtKind.Contract(ContractKind.Decreases, self.comma_tuple(first)?))
             case Tok.Keyword(Kw.Assert):
                 self.bump()
                 let cond = self.expr()?
@@ -1363,12 +1586,48 @@ struct Parser:
             l = mk(ExprKind.Binary(BinOp.And, l, r), span)
         return Ok(l)
 
+    fn is_decreases_stmt(self) -> bool:
+        match self.peek_at(1):
+            case Tok.Assign | Tok.PlusEq | Tok.MinusEq | Tok.StarEq | Tok.SlashEq:
+                return false
+            case Tok.PercentEq | Tok.AmpEq | Tok.PipeEq | Tok.CaretEq | Tok.ShlEq | Tok.ShrEq:
+                return false
+            case Tok.Colon | Tok.Dot | Tok.LBracket | Tok.Comma | Tok.Newline | Tok.Dedent | Tok.Eof:
+                return false
+            case _:
+                return true
+
+    fn is_quant(self) -> bool:
+        match self.peek():
+            case Tok.Ident(s) if s == "forall" or s == "exists":
+                match self.peek_at(1):
+                    case Tok.Ident(_):
+                        return self.peek_at(2) == Tok.Keyword(Kw.In)
+                    case _:
+                        return false
+            case _:
+                return false
+
+    fn quant_expr(ref self) -> Result[Expr, ()]:
+        let start = self.span()
+        let is_forall = self.peek() == Tok.Ident("forall")
+        self.bump()
+        let (name, name_span) = self.expect_ident("quantifier variable")?
+        self.expect(Tok.Keyword(Kw.In), "`in`")?
+        let iter = self.range_expr()?
+        self.expect(Tok.Colon, "`:`")?
+        let body = self.expr()?
+        let span = start.to(body.span)
+        return Ok(mk(ExprKind.Quant(is_forall, name, name_span, iter, body), span))
+
     fn not_expr(ref self) -> Result[Expr, ()]:
         if self.at_kw(Kw.Not):
             let s = self.bump()
             let e = self.not_expr()?
             let span = s.to(e.span)
             return Ok(mk(ExprKind.Unary(UnOp.Not, e), span))
+        if self.is_quant():
+            return self.quant_expr()
         return self.comparison()
 
     fn cmp_op(self) -> Option[CmpOp]:
@@ -1485,6 +1744,12 @@ struct Parser:
     fn args(ref self) -> Result[[Arg], ()]:
         var args: [Arg] = []
         while not self.at(Tok.RParen):
+            if self.eat(Tok.DotDot):
+                let e = self.expr()?
+                args.push(Arg(by_ref=false, name=None, is_spread=true, expr=e))
+                if not self.eat(Tok.Comma):
+                    break
+                continue
             let mut_span = self.span()
             var by_ref = false
             if self.eat_kw(Kw.Mut):
@@ -1511,16 +1776,16 @@ struct Parser:
                     pass
             let e = self.expr()?
             if self.at_kw(Kw.For) and len(args) == 0 and name.is_none():
-                let comp = self.comp_tail(e, CompKind.Gen)?
-                args.push(Arg(by_ref=by_ref, name=name, expr=comp))
+                let comp = self.comp_tail(e, CompKind.Gen, None)?
+                args.push(Arg(by_ref=by_ref, name=name, is_spread=false, expr=comp))
                 break
-            args.push(Arg(by_ref=by_ref, name=name, expr=e))
+            args.push(Arg(by_ref=by_ref, name=name, is_spread=false, expr=e))
             if not self.eat(Tok.Comma):
                 break
         self.expect(Tok.RParen, "`)`")?
         return Ok(args)
 
-    fn comp_tail(ref self, body: Expr, kind: CompKind) -> Result[Expr, ()]:
+    fn comp_tail(ref self, body: Expr, kind: CompKind, key: Option[Expr]) -> Result[Expr, ()]:
         self.bump()
         let items = self.targets("loop variable", false)?
         var name = ""
@@ -1550,6 +1815,7 @@ struct Parser:
         let span = body.span.to(self.prev_span())
         let c = Comp(
             kind=kind,
+            key=key,
             body=body,
             name=name,
             name_span=name_span,
@@ -1666,7 +1932,7 @@ struct Parser:
             return Ok(mk(ExprKind.Array([]), sp.to(self.prev_span())))
         let first = self.expr()?
         if self.at_kw(Kw.For):
-            let c = self.comp_tail(first, CompKind.List)?
+            let c = self.comp_tail(first, CompKind.List, None)?
             self.expect(Tok.RBracket, "`]`")?
             return Ok(mk(c.kind, sp.to(self.prev_span())))
         var elems = [first]
@@ -1683,6 +1949,10 @@ struct Parser:
             let k = self.expr()?
             self.expect(Tok.Colon, "`:` between the key and value")?
             let v = self.expr()?
+            if len(entries) == 0 and self.at_kw(Kw.For):
+                let c = self.comp_tail(v, CompKind.Map, Some(k))?
+                self.expect(Tok.RBrace, "`}`")?
+                return Ok(mk(c.kind, sp.to(self.prev_span())))
             entries.push((k, v))
             if not self.eat(Tok.Comma):
                 break
@@ -1728,6 +1998,8 @@ struct Parser:
                 return self.brace(sp)
             case Tok.Keyword(Kw.Par):
                 return self.par_expr(sp)
+            case Tok.Keyword(Kw.Match):
+                return self.match_expr(sp)
             case Tok.Keyword(Kw.Not):
                 # allow `not` in operand positions (e.g. after `==`)
                 let e = self.unary()?
@@ -1792,7 +2064,12 @@ struct Parser:
                                     var pc = c
                                     pc.par = true
                                     let comp = mk(ExprKind.Comp(pc), a.expr.span)
-                                    new_args[0] = Arg(by_ref=a.by_ref, name=a.name, expr=comp)
+                                    new_args[0] = Arg(
+                                        by_ref=a.by_ref,
+                                        name=a.name,
+                                        is_spread=a.is_spread,
+                                        expr=comp
+                                    )
                                     return Ok(mk(ExprKind.Call(callee, new_args), span))
                                 case _:
                                     pass

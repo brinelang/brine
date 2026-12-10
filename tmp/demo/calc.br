@@ -1,0 +1,313 @@
+# A calculator for whole numbers of any size: it parses the expression into a
+# tree, then works it out with Big, a big-integer type written below in plain
+# brine. Bad input is an Err value, never a wrong answer.
+
+const BASE = 1000000000  # a limb holds 9 decimal digits
+const MAX_LIMBS = 4000  # answers stop at 36,000 digits
+
+enum Expr:
+    Num(digits: str)
+    Neg(inner: Expr)
+    Fact(inner: Expr)
+    Bin(op: str, left: Expr, right: Expr)
+
+struct Parser:
+    cs: [str]
+    pos: int
+
+    fn peek(self) -> str:
+        return self.cs[self.pos] if self.pos < len(self.cs) else ""
+
+    fn skip_space(ref self):
+        while self.peek() == " ":
+            self.pos += 1
+
+    fn expr(ref self) -> Result[Expr, str]:  # a + b - c
+        var e = self.term()?
+        self.skip_space()
+        while self.peek() == "+" or self.peek() == "-":
+            let op = self.peek()
+            self.pos += 1
+            e = Expr.Bin(op, e, self.term()?)
+            self.skip_space()
+        return Ok(e)
+
+    fn term(ref self) -> Result[Expr, str]:  # a * b / c % d
+        var e = self.unary()?
+        self.skip_space()
+        while self.peek() in ["*", "/", "%"]:
+            let op = self.peek()
+            self.pos += 1
+            e = Expr.Bin(op, e, self.unary()?)
+            self.skip_space()
+        return Ok(e)
+
+    fn unary(ref self) -> Result[Expr, str]:  # -a, a ^ b
+        self.skip_space()
+        if self.peek() == "-":
+            self.pos += 1
+            return Ok(Expr.Neg(self.unary()?))
+        let base = self.postfix()?
+        self.skip_space()
+        if self.peek() == "^":
+            self.pos += 1
+            return Ok(Expr.Bin("^", base, self.unary()?))
+        return Ok(base)
+
+    fn postfix(ref self) -> Result[Expr, str]:  # a!
+        var e = self.atom()?
+        self.skip_space()
+        while self.peek() == "!":
+            self.pos += 1
+            e = Expr.Fact(e)
+            self.skip_space()
+        return Ok(e)
+
+    fn atom(ref self) -> Result[Expr, str]:  # 42, (a)
+        self.skip_space()
+        let c = self.peek()
+        if c == "(":
+            self.pos += 1
+            let e = self.expr()?
+            self.skip_space()
+            if self.peek() != ")":
+                return Err(f"expected ) at column {self.pos + 1}")
+            self.pos += 1
+            return Ok(e)
+        if not c.is_digit():
+            let found = "the end" if c == "" else f"'{c}'"
+            return Err(f"expected a number at column {self.pos + 1}, found {found}")
+        var digits = ""
+        while self.peek().is_digit():
+            digits += self.peek()
+            self.pos += 1
+        return Ok(Expr.Num(digits))
+
+fn parse(src: str) -> Result[Expr, str]:
+    var p = Parser(cs=src.chars(), pos=0)
+    let e = p.expr()?
+    if p.pos < len(p.cs):
+        return Err(f"unexpected '{p.peek()}' at column {p.pos + 1}")
+    return Ok(e)
+
+# ---- Big: a sign and limbs, least significant first, with no zero limbs at
+# the top (zero has none). Products of limbs stay under 10^18, so they fit an int.
+
+struct Big:
+    neg: bool
+    limbs: [int]
+
+fn trimmed(xs: [int]) -> [int]:
+    var r = xs
+    while len(r) > 0 and r[len(r) - 1] == 0:
+        r.pop()
+    return r
+
+fn make(neg: bool, limbs: [int]) -> Big:
+    let t = trimmed(limbs)
+    return Big(neg=neg and len(t) > 0, limbs=t)  # zero is never negative
+
+fn big(digits: str) -> Big:
+    var limbs: [int] = []
+    var end = len(digits)
+    while end > 0:  # 9 digits at a time, from the right
+        let start = max(0, end - 9)
+        limbs.push(int(digits[start:end]))
+        end = start
+    return make(false, limbs)
+
+fn show(x: Big) -> str:
+    let n = len(x.limbs)
+    if n == 0:
+        return "0"
+    var parts = ["-" if x.neg else "", str(x.limbs[n - 1])]
+    var i = n - 2
+    while i >= 0:
+        let s = str(x.limbs[i])
+        parts.push("0".repeat(9 - len(s)) + s)
+        i -= 1
+    return "".join(parts)
+
+fn cmp_mag(a: [int], b: [int]) -> int:
+    if len(a) != len(b):
+        return -1 if len(a) < len(b) else 1
+    var i = len(a) - 1
+    while i >= 0:
+        if a[i] != b[i]:
+            return -1 if a[i] < b[i] else 1
+        i -= 1
+    return 0
+
+fn add_mag(a: [int], b: [int]) -> [int]:
+    var r: [int] = []
+    var carry = 0
+    for i in 0..max(len(a), len(b)):
+        let s = (a[i] if i < len(a) else 0) + (b[i] if i < len(b) else 0) + carry
+        r.push(s % BASE)
+        carry = s / BASE
+    r.push(carry)
+    return trimmed(r)
+
+fn sub_mag(a: [int], b: [int]) -> [int]:  # needs a >= b
+    var r: [int] = []
+    var borrow = 0
+    for i in 0..len(a):
+        var d = a[i] - borrow - (b[i] if i < len(b) else 0)
+        borrow = 1 if d < 0 else 0
+        r.push(d + borrow * BASE)
+    return trimmed(r)
+
+fn mul_small(a: [int], m: int) -> [int]:  # needs 0 <= m < BASE
+    var r: [int] = []
+    var carry = 0
+    for x in a:
+        let t = x * m + carry
+        r.push(t % BASE)
+        carry = t / BASE
+    r.push(carry)
+    return trimmed(r)
+
+fn mul_mag(a: [int], b: [int]) -> [int]:
+    var r = [0] * (len(a) + len(b))
+    for i in 0..len(a):
+        var carry = 0
+        for j in 0..len(b):
+            let t = r[i + j] + a[i] * b[j] + carry
+            r[i + j] = t % BASE
+            carry = t / BASE
+        r[i + len(b)] = carry
+    return trimmed(r)
+
+fn divmod_mag(a: [int], b: [int]) -> ([int], [int]):  # long division, b not zero
+    var q = [0] * len(a)
+    var r: [int] = []
+    let n = len(b)
+    var i = len(a) - 1
+    while i >= 0:
+        r.insert(0, a[i])  # bring down the next limb
+        r = trimmed(r)
+        # this limb of q is the largest d with b * d <= r; the top limbs bound it
+        var (lo, hi) = (0, 0)
+        if len(r) >= n:
+            let top = (r[n] if len(r) > n else 0) * BASE + r[n - 1]
+            lo = top / (b[n - 1] + 1)
+            hi = min(BASE - 1, top / b[n - 1])
+        while lo < hi:
+            let mid = (lo + hi + 1) / 2
+            if cmp_mag(mul_small(b, mid), r) <= 0:
+                lo = mid
+            else:
+                hi = mid - 1
+        r = sub_mag(r, mul_small(b, lo))
+        q[i] = lo
+        i -= 1
+    return (trimmed(q), r)
+
+fn add(a: Big, b: Big) -> Big:
+    if a.neg == b.neg:
+        return make(a.neg, add_mag(a.limbs, b.limbs))
+    if cmp_mag(a.limbs, b.limbs) >= 0:
+        return make(a.neg, sub_mag(a.limbs, b.limbs))
+    return make(b.neg, sub_mag(b.limbs, a.limbs))
+
+fn negate(a: Big) -> Big:
+    return make(not a.neg, a.limbs)
+
+fn fits(n: int) -> Result[(), str]:
+    if n > MAX_LIMBS:
+        return Err("the answer has more than 36,000 digits")
+    return Ok(())
+
+fn mul(a: Big, b: Big) -> Result[Big, str]:
+    fits(len(a.limbs) + len(b.limbs) - 1)?
+    return Ok(make(a.neg != b.neg, mul_mag(a.limbs, b.limbs)))
+
+fn divide(a: Big, b: Big) -> (Big, Big):  # rounds down, like brine's / and %
+    let (q, r) = divmod_mag(a.limbs, b.limbs)
+    if a.neg == b.neg or len(r) == 0:
+        return (make(a.neg != b.neg, q), make(b.neg, r))
+    return (make(true, add_mag(q, [1])), make(b.neg, sub_mag(b.limbs, r)))
+
+fn power(a: Big, e: Big) -> Result[Big, str]:
+    if e.neg:
+        return Err("negative exponent")
+    if len(a.limbs) == 0 or a.limbs == [1]:  # 0, 1 and -1: no need to multiply
+        let odd = len(e.limbs) > 0 and e.limbs[0] % 2 == 1
+        if len(a.limbs) == 0:
+            return Ok(a if len(e.limbs) > 0 else make(false, [1]))
+        return Ok(make(a.neg and odd, [1]))
+    if len(e.limbs) > 1:
+        return Err("the answer has more than 36,000 digits")
+    var (p, base, n) = (make(false, [1]), a, e.limbs[0] if len(e.limbs) > 0 else 0)
+    while n > 0:  # by squaring
+        if n % 2 == 1:
+            p = mul(p, base)?
+        n /= 2
+        if n > 0:
+            base = mul(base, base)?
+    return Ok(p)
+
+fn factorial(a: Big) -> Result[Big, str]:
+    if a.neg:
+        return Err("factorial of a negative number")
+    if len(a.limbs) > 1:
+        return Err("the answer has more than 36,000 digits")
+    var r = [1]
+    for k in 2..=(a.limbs[0] if len(a.limbs) > 0 else 0):
+        r = mul_small(r, k)
+        fits(len(r))?
+    return Ok(make(false, r))
+
+fn eval(e: Expr) -> Result[Big, str]:
+    match e:
+        case Expr.Num(d):
+            return Ok(big(d))
+        case Expr.Neg(x):
+            return Ok(negate(eval(x)?))
+        case Expr.Fact(x):
+            return factorial(eval(x)?)
+        case Expr.Bin(op, l, r):
+            let (a, b) = (eval(l)?, eval(r)?)
+            match op:
+                case "+":
+                    return Ok(add(a, b))
+                case "-":
+                    return Ok(add(a, negate(b)))
+                case "*":
+                    return mul(a, b)
+                case "/" | "%":
+                    if len(b.limbs) == 0:
+                        return Err("division by zero")
+                    let (q, m) = divide(a, b)
+                    return Ok(q if op == "/" else m)
+                case "^":
+                    return power(a, b)
+                case _:
+                    return Err(f"unknown operator {op}")
+
+fn tree(e: Expr) -> str:
+    match e:
+        case Expr.Num(d):
+            return d
+        case Expr.Neg(x):
+            return f"(- {tree(x)})"
+        case Expr.Fact(x):
+            return f"(! {tree(x)})"
+        case Expr.Bin(op, l, r):
+            return f"({op} {tree(l)} {tree(r)})"
+
+fn main() -> int:
+    let src = " ".join(args())
+    match parse(src):
+        case Err(msg):
+            print(f"error: {msg}")
+            return 1
+        case Ok(t):
+            print(f"tree:  {tree(t)}")
+            match eval(t):
+                case Ok(v):
+                    print(f"value: {show(v)}")
+                    return 0
+                case Err(msg):
+                    print(f"error: {msg}")
+                    return 1

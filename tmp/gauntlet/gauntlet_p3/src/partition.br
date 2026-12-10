@@ -1,0 +1,382 @@
+# Partitioning, hashing, regular sampling, splitter selection, and histogram sketches.
+# Pure and panic-free (`proven partition`, `effects partition: none`).
+from rules.spec import MAX_PARTITIONS, SortOrder, PartitionRange, KeyBounds, empty_key_bounds
+
+const FNV_OFFSET: u64 = 0xcbf29ce484222325
+const FNV_PRIME: u64 = 0x100000001b3
+
+fn fnv1a_bytes(bs: [u8]) -> u64:
+    var h = FNV_OFFSET
+    for i in 0..len(bs):
+        h = (h ^ u64(bs[i])).wrapping_mul(FNV_PRIME)
+    return h
+
+fn fnv1a_str(s: str) -> u64:
+    return fnv1a_bytes(s.bytes())
+
+fn mix64(mut x: u64) -> u64:
+    x = (x ^ (x >> 30)).wrapping_mul(u64(0xbf58476d1ce4e5b9))
+    x = (x ^ (x >> 27)).wrapping_mul(u64(0x94d049bb133111eb))
+    return x ^ (x >> 31)
+
+fn hash_i64(k: int) -> u64:
+    var u: u64 = 0
+    if k >= 0:
+        u = u64(k)
+    else:
+        u = ~u64(-(k + 1))
+    return mix64(u)
+
+fn hash_partition_int(key: int, num_parts: int) -> int:
+    requires 1 <= num_parts <= 1024
+    ensures 0 <= result < num_parts
+    let h = hash_i64(key)
+    return int(h % u64(num_parts))
+
+fn hash_partition_str(key: str, num_parts: int) -> int:
+    requires 1 <= num_parts <= 1024
+    ensures 0 <= result < num_parts
+    let h = mix64(fnv1a_str(key))
+    return int(h % u64(num_parts))
+
+# ---- Sorted Range Partition Table (TeraSort splitters) ----
+
+struct RangePartitioner:
+    num_parts: int
+    # Strictly or weakly increasing (num_parts - 1) splitters:
+    # key < splitters[0] -> part 0
+    # splitters[i-1] <= key < splitters[i] -> part i
+    # key >= splitters[num_parts - 2] -> part num_parts - 1
+    splitters: [int]
+
+    invariant 1 <= self.num_parts <= 1024
+    invariant len(self.splitters) == self.num_parts - 1
+
+    fn route(self, key: int) -> int:
+        ensures 0 <= result < self.num_parts
+        let n = len(self.splitters)
+        if n == 0:
+            return 0
+        var lo = 0
+        var hi = n
+        while lo < hi:
+            invariant 0 <= lo <= hi <= n
+            let mid = lo + (hi - lo) / 2
+            if key < self.splitters[mid]:
+                hi = mid
+            else:
+                lo = mid + 1
+        return lo
+
+    fn route_order(self, key: int, order: SortOrder) -> int:
+        ensures 0 <= result < self.num_parts
+        let p = self.route(key)
+        match order:
+            case SortOrder.Asc:
+                return p
+            case SortOrder.Desc:
+                return self.num_parts - 1 - p
+
+    fn range_of(self, part_id: int) -> PartitionRange:
+        requires 0 <= part_id < self.num_parts
+        ensures result.part_id == part_id
+        ensures result.num_parts == self.num_parts
+        let n = len(self.splitters)
+        if n == 0:
+            return PartitionRange(
+                part_id=0,
+                num_parts=self.num_parts,
+                lo_inclusive=false,
+                hi_exclusive=false,
+                lo_key=0,
+                hi_key=0
+            )
+        if part_id == 0:
+            return PartitionRange(
+                part_id=0,
+                num_parts=self.num_parts,
+                lo_inclusive=false,
+                hi_exclusive=true,
+                lo_key=0,
+                hi_key=self.splitters[0]
+            )
+        if part_id == n:
+            return PartitionRange(
+                part_id=part_id,
+                num_parts=self.num_parts,
+                lo_inclusive=true,
+                hi_exclusive=false,
+                lo_key=self.splitters[n - 1],
+                hi_key=0
+            )
+        let lo = self.splitters[part_id - 1]
+        let hi = self.splitters[part_id]
+        if lo <= hi:
+            return PartitionRange(
+                part_id=part_id,
+                num_parts=self.num_parts,
+                lo_inclusive=true,
+                hi_exclusive=true,
+                lo_key=lo,
+                hi_key=hi
+            )
+        return PartitionRange(
+            part_id=part_id,
+            num_parts=self.num_parts,
+            lo_inclusive=true,
+            hi_exclusive=true,
+            lo_key=lo,
+            hi_key=lo
+        )
+
+fn is_non_decreasing(xs: [int]) -> bool:
+    let n = len(xs)
+    for i in 1..n:
+        if xs[i] < xs[i - 1]:
+            return false
+    return true
+
+fn sort_ints_insertion(mut xs: [int]) -> [int]:
+    ensures len(result) == len(xs)
+    let n = len(xs)
+    var i = 1
+    while i < n:
+        invariant 1 <= i <= n or n == 0
+        invariant len(xs) == n
+        let key = xs[i]
+        var j = i
+        while j > 0 and xs[j - 1] > key:
+            invariant 0 <= j <= i
+            invariant len(xs) == n
+            xs[j] = xs[j - 1]
+            j -= 1
+        xs[j] = key
+        i += 1
+    return xs
+
+fn build_uniform_partitioner(lo: int, hi: int, num_parts: int) -> RangePartitioner:
+    requires 1 <= num_parts <= 1024
+    requires lo <= hi
+    requires hi - lo <= 1000000000000
+    ensures result.num_parts == num_parts
+    var splitters: [int] = []
+    if num_parts == 1:
+        return RangePartitioner(num_parts=1, splitters=splitters)
+    let span = hi - lo
+    let q = span / num_parts
+    let r = span % num_parts
+    var cur = lo
+    var rem = 0
+    for i in 1..num_parts:
+        invariant len(splitters) == i - 1
+        invariant lo <= cur <= hi
+        invariant 0 <= rem < num_parts
+        var inc = q
+        rem += r
+        if rem >= num_parts:
+            rem -= num_parts
+            if inc < span:
+                inc += 1
+        if inc <= hi - cur:
+            cur += inc
+        splitters.push(cur)
+    return RangePartitioner(num_parts=num_parts, splitters=splitters)
+
+fn select_splitters(samples: [int], num_parts: int) -> RangePartitioner:
+    requires 1 <= num_parts <= 1024
+    ensures result.num_parts == num_parts
+    if num_parts == 1:
+        return RangePartitioner(num_parts=1, splitters=[])
+    if len(samples) == 0:
+        var zeros: [int] = []
+        for i in 1..num_parts:
+            invariant len(zeros) == i - 1
+            zeros.push(i)
+        return RangePartitioner(num_parts=num_parts, splitters=zeros)
+    let sorted = sort_ints_insertion(samples)
+    let m = len(sorted)
+    let q = m / num_parts
+    let r = m % num_parts
+    var splitters: [int] = []
+    var idx = 0
+    var rem = 0
+    for p in 1..num_parts:
+        invariant len(splitters) == p - 1
+        invariant 0 <= idx < m
+        invariant 0 <= rem < num_parts
+        var step = q
+        rem += r
+        if rem >= num_parts:
+            rem -= num_parts
+            if step < m:
+                step += 1
+        if step < m - idx:
+            idx += step
+        else:
+            idx = m - 1
+        splitters.push(sorted[idx])
+    return RangePartitioner(num_parts=num_parts, splitters=splitters)
+
+fn sample_sorted_keys(keys: [int], stride: int, max_samples: int) -> [int]:
+    requires 1 <= stride <= 1024
+    requires 1 <= max_samples <= 65536
+    ensures len(result) <= max_samples
+    let n = len(keys)
+    var out: [int] = []
+    if n == 0:
+        return out
+    var step = stride
+    if n / max_samples > step:
+        step = n / max_samples
+        if step < 1:
+            step = 1
+    var i = 0
+    while i < n and len(out) < max_samples:
+        invariant 0 <= i <= n
+        invariant 0 <= len(out) <= max_samples
+        out.push(keys[i])
+        if n - i <= step:
+            break
+        i += step
+    return out
+
+# ---- Partition Balance & Skew Analysis ----
+
+struct PartitionStats:
+    counts: [int]
+    total: int
+    min_count: int
+    max_count: int
+    empty_parts: int
+
+    invariant 0 <= self.total
+    invariant 0 <= self.min_count <= self.max_count
+    invariant 0 <= self.empty_parts <= len(self.counts)
+
+fn compute_partition_stats(counts: [int]) -> PartitionStats:
+    let n = len(counts)
+    if n == 0:
+        return PartitionStats(counts=[], total=0, min_count=0, max_count=0, empty_parts=0)
+    var clean: [int] = []
+    var total = 0
+    var lo = 0
+    var hi = 0
+    var empties = 0
+    for i in 0..n:
+        invariant len(clean) == i
+        invariant 0 <= total
+        invariant 0 <= lo <= hi
+        invariant 0 <= empties <= i
+        var c = counts[i]
+        if c < 0:
+            c = 0
+        if c > 1000000000:
+            c = 1000000000
+        clean.push(c)
+        if total <= 1000000000000 - c:
+            total += c
+        if i == 0:
+            lo = c
+            hi = c
+        else:
+            if c < lo:
+                lo = c
+            if c > hi:
+                hi = c
+        if c == 0:
+            empties += 1
+    return PartitionStats(
+        counts=clean,
+        total=total,
+        min_count=lo,
+        max_count=hi,
+        empty_parts=empties
+    )
+
+fn skew_ratio_percent(st: PartitionStats) -> int:
+    ensures result >= 0
+    let n = len(st.counts)
+    if n == 0 or st.total == 0:
+        return 100
+    let avg = st.total / n
+    if avg <= 0:
+        return 100
+    if st.max_count > 1000000000:
+        return 1000000
+    return (st.max_count * 100) / avg
+
+# ---- Fixed-Bucket Histogram Sketch ----
+
+struct Histogram:
+    lo: int
+    hi: int
+    num_buckets: int
+    buckets: [int]
+    underflow: int
+    overflow: int
+
+    invariant 1 <= self.num_buckets <= 256
+    invariant len(self.buckets) == self.num_buckets
+    invariant self.lo <= self.hi
+    invariant 0 <= self.underflow
+    invariant 0 <= self.overflow
+
+    fn add(ref self, x: int):
+        if x < self.lo:
+            if self.underflow < 1000000000:
+                self.underflow += 1
+            return
+        if x > self.hi:
+            if self.overflow < 1000000000:
+                self.overflow += 1
+            return
+        var b = 0
+        if self.lo >= -1000000000000 and self.hi <= 1000000000000:
+            let span = self.hi - self.lo
+            if span > 0:
+                let rel = x - self.lo
+                if x == self.hi:
+                    b = self.num_buckets - 1
+                else:
+                    b = (rel * self.num_buckets) / span
+        if self.buckets[b] < 1000000000:
+            self.buckets[b] += 1
+
+    fn total_count(self) -> int:
+        ensures result >= 0
+        var s = self.underflow
+        if s <= 1000000000000 - self.overflow:
+            s += self.overflow
+        for i in 0..len(self.buckets):
+            invariant 0 <= s
+            let v = self.buckets[i]
+            if v > 0 and v <= 1000000000 and s <= 1000000000000 - v:
+                s += v
+        return s
+
+fn new_histogram(lo: int, hi: int, num_buckets: int) -> Histogram:
+    requires lo <= hi
+    requires 1 <= num_buckets <= 256
+    ensures result.num_buckets == num_buckets
+    return Histogram(
+        lo=lo,
+        hi=hi,
+        num_buckets=num_buckets,
+        buckets=[0] * num_buckets,
+        underflow=0,
+        overflow=0
+    )
+
+fn bounds_of_keys(keys: [int]) -> KeyBounds:
+    if len(keys) == 0:
+        return empty_key_bounds()
+    var lo = keys[0]
+    var hi = keys[0]
+    for i in 1..len(keys):
+        invariant lo <= hi
+        let k = keys[i]
+        if k < lo:
+            lo = k
+        if k > hi:
+            hi = k
+    return KeyBounds(has_keys=true, min_key=lo, max_key=hi, count=len(keys))

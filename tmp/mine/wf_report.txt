@@ -1,0 +1,110 @@
+<task-notification>
+<task-id>a9196bd30b1c1a9d0</task-id>
+<tool-use-id>toolu_01XouejTmFJbVju9mg32WYbS</tool-use-id>
+<output-file>C:\Users\konar\AppData\Local\Temp\claude\C--Users-konar-code-brine\63257dfa-5b06-4442-b12b-b6e8b3415346\tasks\a9196bd30b1c1a9d0.output</output-file>
+<status>completed</status>
+<summary>Agent "Research wordfreq speedup" finished</summary>
+<note>A task-notification fires each time this agent stops with no live background children of its own. The user can send it another message and resume it, so the same task-id may notify more than once.</note>
+<result>I've finished the wordfreq investigation, and neither tier hits the target. Without changing the string layout the best I reached is **21.2 ms vs C's 15.6 ms** (in-process time, baseline x86-64), down from 78.8 ms. Only small strings stored inside the pointer (SSO, an ABI change) gets brine past C: **14.3 ms, or 13.5 ms with a sparser map index (0.86x C)**. That is still above the ≤ 0.7x target, and the reason is below.
+
+**How I measured:** in-process timer, best of 11 runs, output identical in every variant (`514 17586100902 6141`). Starting a process costs about 13 ms on this machine, so wall-clock times add that on top. An empty brine program starts about 2 ms slower than an empty C one (bigger exe and extra DLLs; `brine_rt_init` itself is only 0.2 ms).
+
+## 1. Where the time goes now (78.8 ms)
+- The map ends up with only **514 distinct keys**, so everything sits in L1/L2. This benchmark measures per-operation overhead, not cache misses.
+- **The random-number generator alone (its multiply chain) takes 10.5 ms.** No change to strings or maps can go below that.
+- I wrote a small sampling profiler (`sampler.h`, `prof.sh`, `hot.sh`). Its breakdown of the stock build:
+
+| Area | Share of samples |
+|---|---|
+| `brine_hash_str` (byte-by-byte hash) + `br_hk` | 23% |
+| `brine_map_find` + `brine_map_at_mut` + `brine_map_unique` | 27% |
+| Key comparison: `br_kq` + `brine_str_eq` + `memcmp` (a library call) | ~23% |
+| `main` (the generator loop and the inline `+=`) | 13% |
+| `brine_str_append`, `br_alloc`, `br_free` | 13% |
+
+- Measured by removing pieces: building and freeing the string costs about 19 ms. Each map lookup costs about 20 ms (6.6 ns), and the program does two: `in` plus `[]`/`+=`. The always-on leak counter (a locked add on every alloc and free) costs 4 ms.
+- Two hidden costs:
+  - A 1-byte `+=` called `memcpy`.
+  - After `+=` writes bytes one at a time, an 8-byte load of the string stalls because the CPU can't forward several pending small stores into one load. In one variant a single such load held 13% of all samples.
+
+## 2. Each change, cumulative (ms)
+
+| Step | Time |
+|---|---|
+| stock | 80.1 |
+| leak counter only when `BRINE_LEAKCHECK` is set | 75.8 |
+| one lookup for `if w in m: m[w] += 1` (find once, reuse the entry) | 56.8 |
+| inlined per-map-type lookup with key hash and equality inlined; word-at-a-time hash; inline short-string equality | 53.0 |
+| leaner `+=` (cheap room check, 1-byte path, no `memcpy` calls) | 48.1 |
+| allocator fast paths inlined, no stack frame, division replaced by a table | 43.9 |
+| map index 4× entry capacity instead of 2× (fewer probe collisions) | 42.1 |
+| `s += t[i]` fused into a 1-byte append, written as one 8-byte read-modify-write so the hash's word load doesn't stall; first `+=` to a literal allocates directly | 27.1 |
+| inline "get value pointer" fast path for the reused entry | 26.2 |
+| reuse the string block of a `var w = ""` declared inside a loop instead of free + allocate every iteration | **21.3** |
+| SSO (≤ 7 bytes inside the pointer) with a stronger hash mix | **14.5** |
+| SSO + 8× index | **13.7** |
+
+Things I tried that didn't help:
+- Putting hash tags in the index slots: 0 to −0.8 ms, so dropped.
+- Byte-wise loads in the hash: worse than the word read-modify-write.
+- A stronger hash for heap strings: neutral.
+
+## 3. Best results vs C (in-process ms)
+
+| Build | baseline x86-64 | `-march=x86-64-v3` | `-march=x86-64-v4` |
+|---|---|---|---|
+| stock | 79.5 | 79.1 | 79.1 |
+| best without SSO (`g6.c`) | 21.2 | 19.3 | 18.9 |
+| SSO (`sso.c`) | 14.3 | 14.6 | 14.9 |
+| SSO + 8× index | 13.5 | 13.9 | 14.2 |
+| C `-O2` | 15.8 | 15.9 | 15.7 |
+
+**Why ≤ 0.7x C (about 11 ms) isn't reachable from strings and maps:** the generator chain is 10.5 ms. With SSO, building the strings costs 10.8 ms in total, i.e. it runs right at that floor. The map work adds about 3 ms, mostly mispredicted probe collisions. Getting further would mean making the arithmetic chain itself faster, which is a different optimization from this one.
+
+I ran 10 `tests/programs` (maps, strings, features, aliasing, ownership, …) against the prototype runtime: identical output, and `BRINE_LEAKCHECK` reports 0 live objects.
+
+## 4. Implementation plan
+
+**Runtime (`brine_rt.h` / `brine_rt.c`):**
+1. **Leak counter:** `BR_LIVE` only counts when a `br_leakcheck` flag is set, read in `brine_rt_init`.
+2. **Padding rule:** string data is 8-byte aligned and readable to the end of the 8-byte word that holds its terminating NUL. Heap blocks already satisfy this. Add `brine_ld8` / `brine_st8` / `brine_lowmask` helpers.
+3. **Hash:** short strings take one masked word and one folded multiply; longer ones take 16 bytes per step (`brine_hash_long`). The hash becomes an inline helper; `brine_hash_str` stays exported, with a `brine_x_` twin for the native backends. Iteration order doesn't change, because maps keep insertion order.
+4. **Equality:** inline `brine_str_eq` with a masked-word compare up to 8 bytes, plus a twin.
+5. **`+=`:** lean `brine_str_add` using `brine_str_room`. New inline `brine_str_add_byte(&amp;s, c)`, plus `brine_str_add_byte_slow`, whose fast path turns a short literal into a fresh 32-byte block. Small inline copies in `brine_str_concat`.
+6. **Allocator:** always-inline, frameless `br_alloc` / `br_free`, `noinline` miss paths, the `br_spare_n` table, and `br_str_alloc` calling `br_alloc` directly.
+7. **Map:**
+   - `brine_map_probe(m, k, h, keq, ksz)`, always-inline, plus `brine_x_map_probe` (indirect call).
+   - `brine_map_val_mut(&amp;m, e, k, vsz)`: inline when the map is unshared; otherwise make it unique and look the key up again.
+   - Index at ≥ 4× capacity. This doubles index memory, so consider 32-bit slots.
+   - `brine_str_reset(&amp;s, lit)`.
+
+**Lowering (`compiler/lower.br`):**
+- **A.** `map_ty()` also emits `br_mf_&lt;m&gt;(m, k)`, which calls `br_hk_&lt;m&gt;` and then `brine_map_probe` with `Global(br_kq_&lt;m&gt;)`. Use it for `Contains` and `Get`. The C backend then inlines the whole lookup.
+- **B.** `Contains` on a map, with local `m` and `k`, followed by `m[k] op= v` as the first statement of the then-block (right-hand side with no calls or `ref` arguments): reuse the entry. Otherwise the entry index can go stale, which would be memory-unsafe.
+- **C.** In the compound-assign path (around line 2511): if the type is `str` and the value is `Index` on a `str`, emit a byte load (with the same bounds-check panic as `brine_str_at`) and call `brine_str_add_byte`.
+- **D.** `str_lit` pads literal data to a multiple of 8 bytes. Both backends get this, since it's IR data.
+- **E.** Loop-body `var s = "lit"`: hoist it, assign with `brine_str_reset`, skip the per-iteration release, and release on every loop exit. Don't apply it in `par` bodies. This is the riskiest step; leakcheck will catch mistakes.
+
+**Native backends (x64/a64):** steps 1–9 don't change any value layout. The backends only need `brine_x_` twins for the new inline helpers; the existing `brine_` → `brine_x_` name mapping already covers that.
+
+**Risks:**
+- Reading past the string length depends on the padding rule. Every `brine_str` not made by `br_str_alloc` needs checking (`brine_bytes` is fine at 24-byte elements). Sanitizers would flag unpadded literals.
+- The word tricks assume little-endian, which x86-64, AArch64 and wasm all are.
+- 4× index memory for big maps.
+- B and E are correctness-sensitive.
+
+**SSO (tier 2):** tagged pointer with bit 0 = 1, length in bits 1–3, bytes in bits 8–63. It must be canonical: every string ≤ 7 bytes is always tagged. That makes the hash on the tagged word, equality a bitwise compare, `+=` register-only, and no allocation. But it changes the `str` ABI:
+- every runtime function that reads `s-&gt;len` or `s-&gt;data` needs a normalizing view;
+- the lowering's direct loads of offset 8 and +16 (`len`, indexing, iteration, slices) must handle the tag;
+- the inline refcounting in x64.br and a64.br needs a tag test, because `cmp [p],0` on a tagged value would crash;
+- the gdb printer, FFI/OS buffers and wasm need updating.
+
+It's large, but SSO was the only change I tried that put brine ahead of C here. The compiler itself, which is heavy on strings and maps, would likely benefit from both tiers.
+
+## Files
+Everything is in `C:\Users\konar\code\brine\tmp\proto\wordfreq\`:
+- `runtime\brine_rt.h`, `runtime\brine_rt.c`: every change behind a `P_*` flag (`P_NOLIVE`, `P_EQ`, `P_HASHI`, `P_FIND`, `P_LEAN`, `P_FASTALLOC`, `P_LF4`/`P_LF8`, `P_ADDB`, `P_ADDB_W`, `P_VALMUT`, `P_RESET`, `P_SSO`, `P_SSOH2`). The best non-SSO set is in the `G6` flags.
+- `g1.c` … `g6.c`, `sso.c`: the generated C hand-edited the way each lowering change would produce it.
+- `ladder.sh` reproduces the table in section 2. `t.sh` is the timer, `cref.c` the timed C reference.</result>
+<usage><subagent_tokens>269649</subagent_tokens><tool_uses>137</tool_uses><duration_ms>2104986</duration_ms></usage>
+</task-notification>

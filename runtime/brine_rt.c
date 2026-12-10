@@ -228,6 +228,9 @@ static int64_t br_local_rank = 0;
 /* ============================================================ panics */
 static void br_flush(void) { fflush(stdout); }
 static void br_gpu_settle(void);
+static void br_gpu_cache_clear(void);
+static void br_gpu_cache_evict(brine_arr *a);
+static int br_gpu_cache_n;
 
 /* Set by the first panic. Only that one is reported: a thread that fails
  * (or prints) after it waits for the exit, so a `par` region failing on many
@@ -240,7 +243,44 @@ static void br_panic_claim(void) {
     if (__atomic_exchange_n(&br_panicking, 1, __ATOMIC_SEQ_CST)) br_park();
 }
 
+#ifdef BRINE_LIB
+BR_TLS jmp_buf brine_lib_jmp;
+BR_TLS int brine_lib_armed = 0;
+static BR_TLS char br_lib_err[1024];
+
+void brine_lib_clear_err(void) { br_lib_err[0] = '\0'; }
+
+void brine_lib_set_err(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(br_lib_err, sizeof br_lib_err, fmt, ap);
+    va_end(ap);
+}
+
+void brine_lib_set_err_n(const char *s, int64_t len) {
+    if (!s || len <= 0) {
+        br_lib_err[0] = '\0';
+        return;
+    }
+    size_t n = (size_t)len;
+    if (n >= sizeof br_lib_err) n = sizeof br_lib_err - 1;
+    memcpy(br_lib_err, s, n);
+    br_lib_err[n] = '\0';
+}
+
+BRINE_EXPORT const char *brine_lib_last_error(void) { return br_lib_err; }
+
+BRINE_EXPORT void brine_lib_free(void *p) { free(p); }
+#endif
+
 void brine_panic_at(const char *loc, const char *msg) {
+#ifdef BRINE_LIB
+    if (brine_lib_armed) {
+        brine_lib_set_err("%s (%s)", msg ? msg : "panic", loc ? loc : "<lib>");
+        brine_lib_armed = 0;
+        longjmp(brine_lib_jmp, 1);
+    }
+#endif
     br_panic_claim();
     /* under the output lock, so other threads' output (the GPU log) can't
      * land in the middle */
@@ -352,6 +392,13 @@ static void br_stack_leave(void) {
 
 static void br_world_finish(const char *how);
 void brine_exit(int64_t code) {
+#ifdef BRINE_LIB
+    if (brine_lib_armed) {
+        brine_lib_set_err("brine library called exit(%lld)", (long long)code);
+        brine_lib_armed = 0;
+        longjmp(brine_lib_jmp, 1);
+    }
+#endif
     br_flush();
     br_gpu_settle();
     /* like returning from `main`: every rank waits for the others */
@@ -1795,6 +1842,10 @@ brine_arr *brine_bits_new(int64_t len, int64_t fill, const char *loc) {
 void brine_arr_unique(brine_arr **pa) {
     brine_arr *a = *pa;
     if (__atomic_load_n(&a->rc, __ATOMIC_ACQUIRE) == 1) return;
+    if (BR_UNLIKELY(__atomic_load_n(&br_gpu_cache_n, __ATOMIC_RELAXED) > 0)) {
+        br_gpu_cache_evict(a);
+        if (__atomic_load_n(&a->rc, __ATOMIC_ACQUIRE) == 1) return;
+    }
     brine_arr *n = (brine_arr *)brine_alloc(sizeof(brine_arr));
     *n = *a;
     BR_LIVE(1);
@@ -3011,6 +3062,22 @@ enum { BR_GS_NONE, BR_GS_INIT, BR_GS_READY, BR_GS_FAILED };
  * threads per core */
 #define BR_CPU_EFF 0.5
 
+/* persistent device buffer cache: keeps arrays resident on the GPU between
+ * `par` constructs so repeated reads and chained constructs skip host->device
+ * copies. Each live entry holds a reference on `host`, so any CPU mutation
+ * enters `brine_arr_unique` and evicts the cache entry cleanly without copying
+ * when the caller is the only other owner. */
+#define BR_GPU_CACHE_MAX 64
+
+typedef struct {
+    brine_arr *host;
+    br_gpu_ptr dev;
+    size_t cap;
+    size_t bytes;
+    uint64_t lru;
+    int pinned;
+} br_gcache_ent;
+
 static struct {
     br_mutex mu; /* the fields below */
     br_cond cv;
@@ -3024,12 +3091,18 @@ static struct {
     char *stage;
     size_t stage_cap;
     int stage_pinned;
+    char *bounce;
+    size_t bounce_cap;
     double bw;     /* bytes per second, host <-> device */
     double init_s; /* how long getting the device ready takes */
     char name[128];
     int sms;
     double speed;     /* how much faster than one CPU thread at f32 and integer code */
     double f64_ratio; /* the same at f64 code */
+    br_gcache_ent cache[BR_GPU_CACHE_MAX];
+    size_t cache_bytes;
+    size_t cache_limit;
+    uint64_t lru;
 } br_gpu;
 
 /* what the runtime learned about one construct */
@@ -3055,6 +3128,12 @@ static void br_gpu_setup(void) {
     br_gpu.init_s = 0.3;
     br_gpu.speed = 150;
     br_gpu.f64_ratio = 40;
+    br_gpu.cache_limit = (size_t)1024 << 20;
+    const char *cm = getenv("BRINE_GPU_CACHE_MB");
+    if (cm && *cm) {
+        long mb = strtol(cm, NULL, 10);
+        if (mb >= 0) br_gpu.cache_limit = (size_t)mb << 20;
+    }
 }
 
 static void br_gpu_logf(const char *fmt, ...) {
@@ -3101,6 +3180,8 @@ static int br_gpu_ordinal(int n, char *why, size_t nwhy) {
 static br_gpu_res br_dev_bind(void);
 static br_gpu_res br_dev_alloc(br_gpu_ptr *p, size_t n);
 static void br_dev_free(br_gpu_ptr p);
+static br_gpu_res br_dev_buf_alloc(br_gpu_ptr *p, size_t n);
+static void br_dev_buf_free(br_gpu_ptr p);
 /* host memory the device copies from quickly, or NULL */
 static void *br_dev_host_alloc(size_t n);
 static void br_dev_host_free(void *p);
@@ -3132,6 +3213,13 @@ typedef struct {
     br_id ps;
 } br_mtl_fn;
 
+typedef struct {
+    br_id obj;
+    br_gpu_ptr at;
+    char *mem;
+    size_t len;
+} br_mtl_buf;
+
 static struct {
     br_id (*cls)(const char *);
     br_sel (*sel)(const char *);
@@ -3143,6 +3231,7 @@ static struct {
     br_gpu_ptr buf_at, flag_at, stk_at;
     char *buf_mem, *flag_mem;
     size_t buf_len, stk_len;
+    br_mtl_buf cbufs[BR_GPU_CACHE_MAX];
     uint64_t stack;
     br_mtl_fn *fns;
     int nfns;
@@ -3304,6 +3393,34 @@ static void br_dev_free(br_gpu_ptr p) {
     br_mtl.buf_len = 0;
 }
 
+static br_gpu_res br_dev_buf_alloc(br_gpu_ptr *p, size_t n) {
+    for (int i = 0; i < BR_GPU_CACHE_MAX; i++) {
+        if (!br_mtl.cbufs[i].obj) {
+            br_id b = br_mtl_buffer(n, p);
+            if (!b) return BR_GPU_OOM;
+            br_mtl.cbufs[i].obj = b;
+            br_mtl.cbufs[i].at = *p;
+            br_mtl.cbufs[i].mem = (char *)br_oc(b, "contents");
+            br_mtl.cbufs[i].len = n;
+            return 0;
+        }
+    }
+    return BR_GPU_OOM;
+}
+
+static void br_dev_buf_free(br_gpu_ptr p) {
+    for (int i = 0; i < BR_GPU_CACHE_MAX; i++) {
+        if (br_mtl.cbufs[i].obj && br_mtl.cbufs[i].at == p) {
+            BR_OBJC(void)(br_mtl.cbufs[i].obj, br_mtl.sel("release"));
+            br_mtl.cbufs[i].obj = NULL;
+            br_mtl.cbufs[i].at = 0;
+            br_mtl.cbufs[i].mem = NULL;
+            br_mtl.cbufs[i].len = 0;
+            return;
+        }
+    }
+}
+
 static void *br_dev_host_alloc(size_t n) {
     (void)n;
     return NULL;
@@ -3314,6 +3431,10 @@ static void br_dev_host_free(void *p) { (void)p; }
 static char *br_mtl_host(br_gpu_ptr d, size_t n) {
     if (br_mtl.buf && d >= br_mtl.buf_at && d + n <= br_mtl.buf_at + br_mtl.buf_len) return br_mtl.buf_mem + (d - br_mtl.buf_at);
     if (d >= br_mtl.flag_at && d + n <= br_mtl.flag_at + 256) return br_mtl.flag_mem + (d - br_mtl.flag_at);
+    for (int i = 0; i < BR_GPU_CACHE_MAX; i++) {
+        br_mtl_buf *cb = &br_mtl.cbufs[i];
+        if (cb->obj && d >= cb->at && d + n <= cb->at + cb->len) return cb->mem + (d - cb->at);
+    }
     snprintf(br_mtl.err, sizeof br_mtl.err, "an address outside the GPU's buffers");
     return NULL;
 }
@@ -3372,6 +3493,8 @@ static br_gpu_res br_mtl_dispatch(br_id ps, const uint64_t *a, size_t na, unsign
     BR_OBJC(void, br_id, unsigned long)(enc, use, br_mtl.buf, 3);
     BR_OBJC(void, br_id, unsigned long)(enc, use, br_mtl.flag, 3);
     if (br_mtl.stk) BR_OBJC(void, br_id, unsigned long)(enc, use, br_mtl.stk, 3);
+    for (int i = 0; i < BR_GPU_CACHE_MAX; i++)
+        if (br_mtl.cbufs[i].obj) BR_OBJC(void, br_id, unsigned long)(enc, use, br_mtl.cbufs[i].obj, 3);
     br_mtl_size tg = {per, 1, 1};
     if (groups) {
         br_mtl_size g = {groups, 1, 1};
@@ -3578,6 +3701,8 @@ static int br_dev_open(const char *ptx, char *why, size_t nwhy) {
 static br_gpu_res br_dev_bind(void) { return br_cu.CtxSetCurrent(br_cu_ctx); }
 static br_gpu_res br_dev_alloc(br_gpu_ptr *p, size_t n) { return br_cu.MemAlloc(p, n); }
 static void br_dev_free(br_gpu_ptr p) { br_cu.MemFree(p); }
+static br_gpu_res br_dev_buf_alloc(br_gpu_ptr *p, size_t n) { return br_cu.MemAlloc(p, n); }
+static void br_dev_buf_free(br_gpu_ptr p) { br_cu.MemFree(p); }
 static void *br_dev_host_alloc(size_t n) {
     void *p = NULL;
     return br_cu.MemAllocHost(&p, n) == 0 ? p : NULL;
@@ -3667,15 +3792,210 @@ static br_kst *br_kstate(brine_kernel *k) {
     return (br_kst *)k->state;
 }
 
+/* ------------------------------------------------------------ device cache */
+#define BR_ALIGN(x, a) (((x) + (a) - 1) & ~(uint64_t)((a) - 1))
+#define BR_GPU_SMALL 65536
+/* Releases host references for cache slots whose user references all dropped
+ * (rc == 1: the cache itself is the sole owner). Device buffers stay pooled. */
+static void br_gpu_cache_sweep(void) {
+    brine_arr *dead[BR_GPU_CACHE_MAX];
+    int nd = 0;
+    br_lock(&br_gpu.mu);
+    for (int i = 0; i < BR_GPU_CACHE_MAX; i++) {
+        br_gcache_ent *e = &br_gpu.cache[i];
+        if (e->host && !e->pinned && __atomic_load_n(&e->host->rc, __ATOMIC_ACQUIRE) == 1) {
+            dead[nd++] = e->host;
+            e->host = NULL;
+            e->bytes = 0;
+            __atomic_fetch_sub(&br_gpu_cache_n, 1, __ATOMIC_RELEASE);
+        }
+    }
+    br_unlock(&br_gpu.mu);
+    for (int i = 0; i < nd; i++) brine_arr_release(dead[i]);
+}
+
+/* Called from `brine_arr_unique` before a CPU mutation: detaches `a` from the
+ * GPU cache so the caller can mutate `a` in place when `rc` drops to 1. */
+static void br_gpu_cache_evict(brine_arr *a) {
+    brine_arr *drop = NULL;
+    br_lock(&br_gpu.mu);
+    for (int i = 0; i < BR_GPU_CACHE_MAX; i++) {
+        br_gcache_ent *e = &br_gpu.cache[i];
+        if (e->host == a && !e->pinned) {
+            drop = e->host;
+            e->host = NULL;
+            e->bytes = 0;
+            __atomic_fetch_sub(&br_gpu_cache_n, 1, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    br_unlock(&br_gpu.mu);
+    if (drop) brine_arr_release(drop);
+}
+
+/* Releases every cached host reference on normal shutdown (before leakcheck). */
+static void br_gpu_cache_clear(void) {
+    brine_arr *drop[BR_GPU_CACHE_MAX];
+    int nd = 0;
+    br_lock(&br_gpu.mu);
+    for (int i = 0; i < BR_GPU_CACHE_MAX; i++) {
+        br_gcache_ent *e = &br_gpu.cache[i];
+        if (e->host) {
+            drop[nd++] = e->host;
+            e->host = NULL;
+            e->bytes = 0;
+            __atomic_fetch_sub(&br_gpu_cache_n, 1, __ATOMIC_RELEASE);
+        }
+    }
+    br_unlock(&br_gpu.mu);
+    for (int i = 0; i < nd; i++) brine_arr_release(drop[i]);
+}
+
+static int br_gpu_cache_has(const brine_arr *a) {
+    if (__atomic_load_n(&br_gpu_cache_n, __ATOMIC_RELAXED) == 0) return 0;
+    int hit = 0;
+    br_lock(&br_gpu.mu);
+    for (int i = 0; i < BR_GPU_CACHE_MAX; i++) {
+        if (br_gpu.cache[i].host == a) {
+            hit = 1;
+            break;
+        }
+    }
+    br_unlock(&br_gpu.mu);
+    return hit;
+}
+
+/* Frees one unpinned device buffer from the pool/cache (preferring already
+ * detached pooled buffers, then oldest LRU live entries). Holds br_gpu.run. */
+static int br_gpu_cache_reclaim_one(void) {
+    int best = -1;
+    brine_arr *drop = NULL;
+    br_gpu_ptr d = 0;
+    br_lock(&br_gpu.mu);
+    for (int i = 0; i < BR_GPU_CACHE_MAX; i++) {
+        br_gcache_ent *e = &br_gpu.cache[i];
+        if (!e->dev || e->pinned) continue;
+        if (!e->host) {
+            best = i;
+            break;
+        }
+        if (best < 0 || e->lru < br_gpu.cache[best].lru) best = i;
+    }
+    if (best >= 0) {
+        br_gcache_ent *e = &br_gpu.cache[best];
+        if (e->host) {
+            drop = e->host;
+            e->host = NULL;
+            e->bytes = 0;
+            __atomic_fetch_sub(&br_gpu_cache_n, 1, __ATOMIC_RELEASE);
+        }
+        d = e->dev;
+        br_gpu.cache_bytes -= e->cap;
+        e->dev = 0;
+        e->cap = 0;
+    }
+    br_unlock(&br_gpu.mu);
+    if (drop) brine_arr_release(drop);
+    if (d) br_dev_buf_free(d);
+    return best >= 0;
+}
+
+/* Acquires a pooled/fresh device buffer of at least `need` bytes and marks its
+ * slot pinned. Returns the slot index, or -1 if uncacheable/OOM (`*oom`). */
+static int br_gpu_cache_alloc_slot(size_t need, br_gpu_ptr *dev_out, br_gpu_res *r, int *oom) {
+    *r = 0;
+    *oom = 0;
+    brine_arr *drop = NULL;
+    /* 1. Try reusing a free pooled buffer of fitting capacity (need <= cap <= 2*need) */
+    br_lock(&br_gpu.mu);
+    int best_pool = -1;
+    int empty = -1;
+    int victim = -1;
+    for (int i = 0; i < BR_GPU_CACHE_MAX; i++) {
+        br_gcache_ent *e = &br_gpu.cache[i];
+        if (e->pinned) continue;
+        if (!e->host && e->dev && e->cap >= need && e->cap <= need * 2 + 65536) {
+            if (best_pool < 0 || e->cap < br_gpu.cache[best_pool].cap) best_pool = i;
+        }
+        if (!e->dev && empty < 0) empty = i;
+        if (e->dev && (victim < 0 || (!e->host && br_gpu.cache[victim].host) ||
+                       ((!e->host) == (!br_gpu.cache[victim].host) && e->lru < br_gpu.cache[victim].lru)))
+            victim = i;
+    }
+    if (best_pool >= 0) {
+        br_gcache_ent *e = &br_gpu.cache[best_pool];
+        e->pinned = 1;
+        e->lru = ++br_gpu.lru;
+        *dev_out = e->dev;
+        br_unlock(&br_gpu.mu);
+        return best_pool;
+    }
+    br_unlock(&br_gpu.mu);
+
+    /* 2. Reclaim pooled/LRU VRAM until within budget */
+    while (br_gpu.cache_bytes + need > br_gpu.cache_limit) {
+        if (!br_gpu_cache_reclaim_one()) break;
+    }
+    /* Find an empty slot, reclaiming a victim if table is full */
+    for (;;) {
+        br_lock(&br_gpu.mu);
+        empty = -1;
+        for (int i = 0; i < BR_GPU_CACHE_MAX; i++) {
+            if (!br_gpu.cache[i].dev && !br_gpu.cache[i].pinned) {
+                empty = i;
+                break;
+            }
+        }
+        if (empty >= 0) {
+            br_gpu.cache[empty].pinned = 1;
+            br_unlock(&br_gpu.mu);
+            break;
+        }
+        br_unlock(&br_gpu.mu);
+        if (!br_gpu_cache_reclaim_one()) return -1;
+    }
+
+    size_t alloc_sz = (size_t)BR_ALIGN((uint64_t)need, 4096);
+    br_gpu_ptr d = 0;
+    *r = br_dev_buf_alloc(&d, alloc_sz);
+    while (*r != 0 && br_gpu_cache_reclaim_one()) {
+        *r = br_dev_buf_alloc(&d, alloc_sz);
+    }
+    if (*r != 0) {
+        br_lock(&br_gpu.mu);
+        br_gpu.cache[empty].pinned = 0;
+        br_unlock(&br_gpu.mu);
+        *oom = 1;
+        return -1;
+    }
+    br_lock(&br_gpu.mu);
+    br_gcache_ent *e = &br_gpu.cache[empty];
+    e->dev = d;
+    e->cap = alloc_sz;
+    e->host = NULL;
+    e->bytes = 0;
+    e->lru = ++br_gpu.lru;
+    br_gpu.cache_bytes += alloc_sz;
+    br_unlock(&br_gpu.mu);
+    (void)drop;
+    (void)victim;
+    *dev_out = d;
+    return empty;
+}
+
 /* ------------------------------------------------------------ copies */
 /* One array the device needs: its header at `hoff` and its elements at
- * `doff` in the device buffer. Staged ones are copied with the context in one
- * piece (headers, small arrays, arrays of arrays, whose pointers are
- * rewritten); the others straight from the array. */
+ * `doff` in the device buffer (or in a persistent cached buffer `dev`).
+ * Staged ones are copied with the context in one piece (headers, small
+ * arrays, arrays of arrays, whose pointers are rewritten); the others
+ * straight from the array. */
 typedef struct {
     const brine_arr *host;
     int64_t node;
     uint64_t hoff, doff, bytes;
+    br_gpu_ptr dev;
+    int cache_slot;
+    int cached, cacheable;
     int written, read, staged;
     /* BRINE_GA_DENSE: iteration k writes element first + k only */
     int dense;
@@ -3693,10 +4013,8 @@ typedef struct {
     /* the iterations the device runs */
     int64_t lo, hi;
     int ok;
+    int hits; /* arrays already resident on the device */
 } br_gplan;
-
-#define BR_ALIGN(x, a) (((x) + (a) - 1) & ~(uint64_t)((a) - 1))
-#define BR_GPU_SMALL 65536
 
 static int64_t br_gplan_find(br_gplan *p, const void *h, int64_t *slot) {
     uint64_t x = (uint64_t)(uintptr_t)h;
@@ -3743,6 +4061,10 @@ static void br_gplan_add(br_gplan *p, const brine_arr *a, int64_t node, int writ
     if (i >= 0) {
         p->a[i].written |= written;
         p->a[i].read |= read;
+        if (p->a[i].written && p->a[i].cached) {
+            p->a[i].cached = 0;
+            p->hits--;
+        }
         if (p->a[i].dense != dense || p->a[i].first != first) {
             p->a[i].dense = 0;
             p->a[i].read = 1;
@@ -3768,6 +4090,10 @@ static void br_gplan_add(br_gplan *p, const brine_arr *a, int64_t node, int writ
     g->host = a;
     g->node = node;
     g->bytes = (uint64_t)a->len * (uint64_t)esz;
+    g->dev = 0;
+    g->cache_slot = -1;
+    g->cached = 0;
+    g->cacheable = 0;
     g->written = written;
     g->read = read;
     g->dense = dense;
@@ -3778,6 +4104,14 @@ static void br_gplan_add(br_gplan *p, const brine_arr *a, int64_t node, int writ
     if (g->staged) {
         g->doff = p->stage;
         p->stage = BR_ALIGN(p->stage + g->bytes, 64);
+    } else if (!written && br_gpu_cache_has(a)) {
+        g->cached = 1;
+        g->cacheable = 1;
+        g->doff = 0;
+        p->hits++;
+    } else if (a->cap >= 0 && br_gpu.cache_limit > 0 && g->bytes <= (br_gpu.cache_limit / 4) * 3) {
+        g->cacheable = 1;
+        g->doff = 0;
     } else {
         g->doff = p->direct;
         p->direct = BR_ALIGN(p->direct + g->bytes, 256);
@@ -3807,7 +4141,7 @@ static int br_gplan_make(br_gplan *p, const brine_kernel *k, const void *ctx) {
         br_gplan_add(p, a, fd[2], (fl & BRINE_GA_WRITTEN) != 0, !dense, dense, first, 0);
     }
     for (int64_t i = 0; i < p->na; i++)
-        if (!p->a[i].staged) p->a[i].doff += BR_ALIGN(p->stage, 256);
+        if (!p->a[i].staged && !p->a[i].cacheable) p->a[i].doff += BR_ALIGN(p->stage, 256);
     return p->ok;
 }
 
@@ -3839,7 +4173,7 @@ static uint64_t br_gplan_bytes(const br_gplan *p) {
         const br_garr *g = &p->a[i];
         uint64_t off = 0, out = 0;
         br_garr_out(p, g, &off, &out);
-        if (!g->staged && g->read) b += g->bytes;
+        if (!g->staged && g->read && !g->cached) b += g->bytes;
         if (g->written) b += out;
     }
     return b;
@@ -3848,6 +4182,88 @@ static uint64_t br_gplan_bytes(const br_gplan *p) {
 static int64_t br_gplan_index(br_gplan *p, const void *h) {
     int64_t slot = 0;
     return br_gplan_find(p, h, &slot);
+}
+
+/* Pins cached arrays and acquires pooled device buffers for cacheable arrays.
+ * Must run under br_gpu.run before br_gpu_reserve/br_gpu_copy_in. */
+static br_gpu_res br_gpu_cache_prepare(br_gplan *p, int *oom) {
+    *oom = 0;
+    br_gpu_cache_sweep();
+    uint64_t stage_end = BR_ALIGN(p->stage, 256);
+    for (int64_t i = 0; i < p->na; i++) {
+        br_garr *g = &p->a[i];
+        if (g->staged || g->bytes == 0 || !g->cacheable) continue;
+        if (g->cached && !g->written) {
+            int found = -1;
+            br_lock(&br_gpu.mu);
+            for (int j = 0; j < BR_GPU_CACHE_MAX; j++) {
+                if (br_gpu.cache[j].host == g->host) {
+                    br_gpu.cache[j].pinned = 1;
+                    br_gpu.cache[j].lru = ++br_gpu.lru;
+                    g->dev = br_gpu.cache[j].dev;
+                    found = j;
+                    break;
+                }
+            }
+            br_unlock(&br_gpu.mu);
+            if (found >= 0) {
+                g->cache_slot = found;
+                continue;
+            }
+            /* Evicted between plan and launch: fall through and re-upload */
+            g->cached = 0;
+            if (p->hits > 0) p->hits--;
+        }
+        br_gpu_res r = 0;
+        int sl = br_gpu_cache_alloc_slot((size_t)g->bytes, &g->dev, &r, oom);
+        if (sl >= 0) {
+            g->cache_slot = sl;
+            continue;
+        }
+        if (*oom) return r ? r : BR_GPU_OOM;
+        /* Cache table full of pinned buffers: fall back to scratch br_gpu.buf */
+        g->cacheable = 0;
+        g->dev = 0;
+        g->doff = stage_end + p->direct;
+        p->direct = BR_ALIGN(p->direct + g->bytes, 256);
+    }
+    return 0;
+}
+
+/* Unpins cache slots and commits freshly uploaded/written arrays into the
+ * cache so later constructs skip re-uploading them. */
+static void br_gpu_cache_finish(br_gplan *p, int ok) {
+    br_lock(&br_gpu.mu);
+    for (int64_t i = 0; i < p->na; i++) {
+        br_garr *g = &p->a[i];
+        if (g->cache_slot < 0) continue;
+        br_gcache_ent *e = &br_gpu.cache[g->cache_slot];
+        e->pinned = 0;
+        if (g->cached) {
+            e->lru = ++br_gpu.lru;
+            continue;
+        }
+        int commit = 0;
+        if (!g->written) {
+            commit = ok;
+        } else if (ok) {
+            /* Written array: only cache if the device buffer holds every element */
+            commit = g->read || (p->lo == 0 && g->dense && g->first == 0 && p->hi == g->host->len);
+        }
+        if (commit && e->host == NULL) {
+            int dup = 0;
+            for (int j = 0; j < BR_GPU_CACHE_MAX; j++)
+                if (br_gpu.cache[j].host == g->host) dup = 1;
+            if (!dup) {
+                brine_arr_retain((brine_arr *)g->host);
+                e->host = (brine_arr *)g->host;
+                e->bytes = (size_t)g->bytes;
+                e->lru = ++br_gpu.lru;
+                __atomic_fetch_add(&br_gpu_cache_n, 1, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    br_unlock(&br_gpu.mu);
 }
 
 /* Device memory for `n` bytes (one buffer, kept between launches). */
@@ -3859,8 +4275,13 @@ static int br_gpu_reserve(uint64_t n, br_gpu_res *r) {
     br_gpu.cap = 0;
     uint64_t c = n + n / 4;
     if ((*r = br_dev_alloc(&br_gpu.buf, (size_t)c)) != 0) {
-        br_gpu.buf = 0;
-        return 0;
+        while (br_gpu_cache_reclaim_one()) {
+            if ((*r = br_dev_alloc(&br_gpu.buf, (size_t)c)) == 0) break;
+        }
+        if (*r != 0) {
+            br_gpu.buf = 0;
+            return 0;
+        }
     }
     br_gpu.cap = (size_t)c;
     return 1;
@@ -3883,6 +4304,50 @@ static char *br_gpu_stage(uint64_t n) {
     return br_gpu.stage;
 }
 
+/* Pinned bounce buffer for faster bulk HtoD/DtoH on discrete GPUs. */
+static char *br_gpu_bounce(size_t *cap_out) {
+    if (!br_gpu.bounce && br_gpu.bounce_cap == 0) {
+        size_t sz = (size_t)4 << 20;
+        void *p = br_dev_host_alloc(sz);
+        br_gpu.bounce = (char *)p;
+        br_gpu.bounce_cap = p ? sz : 1; /* 1 = unavailable (e.g. Metal) */
+    }
+    *cap_out = br_gpu.bounce ? br_gpu.bounce_cap : 0;
+    return br_gpu.bounce;
+}
+
+static br_gpu_res br_gpu_htod_bulk(br_gpu_ptr d, const void *h, size_t n) {
+    size_t bcap = 0;
+    char *b = n >= (256u << 10) ? br_gpu_bounce(&bcap) : NULL;
+    if (!b || bcap == 0) return br_dev_htod(d, h, n);
+    const char *src = (const char *)h;
+    size_t off = 0;
+    while (off < n) {
+        size_t chunk = n - off < bcap ? n - off : bcap;
+        memcpy(b, src + off, chunk);
+        br_gpu_res r = br_dev_htod(d + off, b, chunk);
+        if (r) return r;
+        off += chunk;
+    }
+    return 0;
+}
+
+static br_gpu_res br_gpu_dtoh_bulk(void *h, br_gpu_ptr d, size_t n) {
+    size_t bcap = 0;
+    char *b = n >= (256u << 10) ? br_gpu_bounce(&bcap) : NULL;
+    if (!b || bcap == 0) return br_dev_dtoh(h, d, n);
+    char *dst = (char *)h;
+    size_t off = 0;
+    while (off < n) {
+        size_t chunk = n - off < bcap ? n - off : bcap;
+        br_gpu_res r = br_dev_dtoh(b, d + off, chunk);
+        if (r) return r;
+        memcpy(dst + off, b, chunk);
+        off += chunk;
+    }
+    return 0;
+}
+
 /* Copies the context and the arrays to the device: the device context is at
  * br_gpu.buf. Holds br_gpu.run. */
 static br_gpu_res br_gpu_copy_in(br_gplan *p, const void *ctx) {
@@ -3902,7 +4367,7 @@ static br_gpu_res br_gpu_copy_in(br_gplan *p, const void *ctx) {
     for (int64_t i = 0; i < p->na; i++) {
         br_garr *g = &p->a[i];
         memcpy(st + g->hoff, g->host, sizeof(brine_arr));
-        uint64_t d = base + g->doff;
+        uint64_t d = g->dev ? g->dev : (base + g->doff);
         memcpy(st + g->hoff + offsetof(brine_arr, data), &d, 8);
         if (!g->staged || g->bytes == 0) continue;
         const int64_t *nd = p->nodes + g->node;
@@ -3921,7 +4386,10 @@ static br_gpu_res br_gpu_copy_in(br_gplan *p, const void *ctx) {
     br_gpu_res r = br_dev_htod(base, st, (size_t)p->stage);
     for (int64_t i = 0; i < p->na && r == 0; i++) {
         br_garr *g = &p->a[i];
-        if (!g->staged && g->read && g->bytes > 0) r = br_dev_htod(base + g->doff, g->host->data, (size_t)g->bytes);
+        if (!g->staged && g->read && g->bytes > 0 && !g->cached) {
+            br_gpu_ptr dst = g->dev ? g->dev : (base + g->doff);
+            r = br_gpu_htod_bulk(dst, g->host->data, (size_t)g->bytes);
+        }
     }
     if (r == 0) r = br_dev_zero(br_gpu.err, 4);
     return r;
@@ -3934,7 +4402,10 @@ static br_gpu_res br_gpu_copy_out(br_gplan *p) {
         br_garr *g = &p->a[i];
         uint64_t off = 0, n = 0;
         br_garr_out(p, g, &off, &n);
-        if (g->written && n > 0) r = br_dev_dtoh(g->host->data + off, br_gpu.buf + g->doff + off, (size_t)n);
+        if (g->written && n > 0) {
+            br_gpu_ptr src = (g->dev ? g->dev : (br_gpu.buf + g->doff)) + off;
+            r = br_gpu_dtoh_bulk(g->host->data + off, src, (size_t)n);
+        }
     }
     return r;
 }
@@ -4125,6 +4596,7 @@ static int64_t br_gpu_for(brine_kernel *k, void *ctx, int64_t n, brine_chunk_fn 
     int flag = 0, oom = 0;
     double kern = 0, t1 = t0, t2 = t0;
     if (r == 0) r = br_gpu_func(st, k);
+    if (r == 0) r = br_gpu_cache_prepare(&p, &oom);
     if (r == 0 && !br_gpu_reserve(br_gplan_size(&p), &r)) oom = r == BR_GPU_OOM;
     if (r == 0) r = br_gpu_copy_in(&p, ctx);
     t1 = brine_clock();
@@ -4133,6 +4605,8 @@ static int64_t br_gpu_for(brine_kernel *k, void *ctx, int64_t n, brine_chunk_fn 
     if (r == 0 && !flag) r = br_gpu_copy_out(&p);
     double t3 = brine_clock();
     uint64_t bytes = br_gplan_bytes(&p);
+    int hits = p.hits;
+    br_gpu_cache_finish(&p, r == 0 && !flag);
     br_unlock(&br_gpu.run);
     br_gplan_free(&p);
     if (oom) {
@@ -4157,8 +4631,10 @@ static int64_t br_gpu_for(brine_kernel *k, void *ctx, int64_t n, brine_chunk_fn 
     }
     if (br_gpu.log) {
         char est[48];
-        br_gpu_logf("%s %s n=%lld -> gpu %.3f ms (kernel %.3f ms, copies %.3f ms, %.1f MB%s)", k->where, br_gpu_kind(k),
-                    (long long)n, (t3 - t0) * 1e3, kern * 1e3, copy * 1e3, (double)bytes / 1e6, br_gpu_cpu_est(est, c.cpu_s));
+        char hbuf[32] = "";
+        if (hits > 0) snprintf(hbuf, sizeof hbuf, ", %d cached", hits);
+        br_gpu_logf("%s %s n=%lld -> gpu %.3f ms (kernel %.3f ms, copies %.3f ms, %.1f MB%s%s)", k->where, br_gpu_kind(k),
+                    (long long)n, (t3 - t0) * 1e3, kern * 1e3, copy * 1e3, (double)bytes / 1e6, hbuf, br_gpu_cpu_est(est, c.cpu_s));
     }
     return n;
 }
@@ -4282,11 +4758,12 @@ static int br_gpu_reduce(brine_kernel *k, int64_t n, brine_leaf_fn fn, void *ctx
     int64_t room = (int64_t)1 << h;
     int64_t sz = br_vk_size[k->vk];
     uint64_t half = BR_ALIGN((uint64_t)(room * (sz + 1)), 256);
-    uint64_t at = BR_ALIGN(br_gplan_size(&pl), 256);
     double t0 = brine_clock();
     br_gpu_res r = br_dev_bind();
     int flag = 0, oom = 0;
     if (r == 0) r = br_gpu_func(st, k);
+    if (r == 0) r = br_gpu_cache_prepare(&pl, &oom);
+    uint64_t at = BR_ALIGN(br_gplan_size(&pl), 256);
     if (r == 0 && !br_gpu_reserve(at + 2 * half, &r)) oom = r == BR_GPU_OOM;
     if (r == 0) r = br_gpu_copy_in(&pl, ctx);
     double t1 = brine_clock();
@@ -4309,6 +4786,8 @@ static int br_gpu_reduce(brine_kernel *k, int64_t n, brine_leaf_fn fn, void *ctx
     }
     double t2 = brine_clock();
     uint64_t bytes = br_gplan_bytes(&pl);
+    int hits = pl.hits;
+    br_gpu_cache_finish(&pl, r == 0 && !flag);
     br_unlock(&br_gpu.run);
     br_gplan_free(&pl);
     if (oom) {
@@ -4333,8 +4812,10 @@ static int br_gpu_reduce(brine_kernel *k, int64_t n, brine_leaf_fn fn, void *ctx
     }
     if (br_gpu.log) {
         char est[48];
-        br_gpu_logf("%s %s n=%lld -> gpu %.3f ms (kernels %.3f ms, copies %.3f ms, %.1f MB%s)", k->where, br_gpu_kind(k),
-                    (long long)n, (t2 - t0) * 1e3, (t2 - t1) * 1e3, (t1 - t0) * 1e3, (double)bytes / 1e6,
+        char hbuf[32] = "";
+        if (hits > 0) snprintf(hbuf, sizeof hbuf, ", %d cached", hits);
+        br_gpu_logf("%s %s n=%lld -> gpu %.3f ms (kernels %.3f ms, copies %.3f ms, %.1f MB%s%s)", k->where, br_gpu_kind(k),
+                    (long long)n, (t2 - t0) * 1e3, (t2 - t1) * 1e3, (t1 - t0) * 1e3, (double)bytes / 1e6, hbuf,
                     br_gpu_cpu_est(est, c.cpu_s));
     }
     return 1;
@@ -5361,7 +5842,7 @@ static void br_utf8_args(void) {
 }
 #endif
 
-#ifndef BR_WASM
+#if !defined(BR_WASM) && !defined(BRINE_LIB)
 /* The OS gives the first thread a small stack (1 MB on Windows, 8 MB on
  * Linux) while `par` threads get BR_STACK: so that code that works in `par`
  * works outside it too, `main` runs again on a thread of ours. */
@@ -5375,7 +5856,7 @@ static void br_main_thread(void *p) {
 #endif
 
 void brine_rt_init(int argc, char **argv) {
-#ifndef BR_WASM
+#if !defined(BR_WASM) && !defined(BRINE_LIB)
     static int on_our_thread;
     if (!on_our_thread) {
         on_our_thread = 1;
@@ -5418,10 +5899,108 @@ void brine_rt_shutdown(void) {
     br_procs_free();
     br_flush();
     br_gpu_settle();
+    br_gpu_cache_clear();
     br_world_finish("it returned from `main`");
     br_flush();
     if (br_leakcheck) fprintf(stderr, "brine: %lld live objects at exit\n", (long long)__atomic_load_n(&br_live, __ATOMIC_RELAXED));
 }
+
+#ifdef BRINE_LIB
+static int64_t br_utf8_bad(const unsigned char *p, int64_t n);
+
+void brine_lib_init(void) {
+    static int state = 0; /* 0 = uninit, 1 = initializing, 2 = ready */
+    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2) return;
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        br_leakcheck = getenv("BRINE_LEAKCHECK") != NULL;
+        br_heap_init();
+        br_mutex_init(&br_io_mu);
+        br_mutex_init(&br_pool.mu);
+        br_mutex_init(&br_pool.job_lock);
+        br_cond_init(&br_pool.cv_work);
+        br_cond_init(&br_pool.cv_done);
+        br_gpu_setup();
+        __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2) {
+            br_sleep_ms(1);
+        }
+    }
+}
+
+brine_str *brine_lib_str_in(const char *p, int64_t n, const char *name) {
+    if (n < 0 || (n > 0 && !p)) {
+        brine_lib_set_err("invalid string argument `%s`", name ? name : "");
+        return NULL;
+    }
+    if (n > 0) {
+        int64_t bad = br_utf8_bad((const unsigned char *)p, n);
+        if (bad >= 0) {
+            brine_lib_set_err("invalid UTF-8 in argument `%s` at byte %lld", name ? name : "", (long long)bad);
+            return NULL;
+        }
+    }
+    return brine_str_new(p ? p : "", n);
+}
+
+int32_t brine_lib_arr_view(brine_arr *view, const void *p, int64_t n, int64_t esz, const char *name) {
+    if (n < 0 || (n > 0 && !p)) {
+        brine_lib_set_err("invalid array argument `%s`", name ? name : "");
+        return 0;
+    }
+    view->rc = 1000000000;
+    view->len = n;
+    view->cap = -1; /* borrowed FFI view: CoW copies on write, never GPU-cached or freed */
+    view->esz = esz;
+    view->retain = NULL;
+    view->release = NULL;
+    view->data = (n > 0) ? (char *)p : NULL;
+    return 1;
+}
+
+int32_t brine_lib_str_out(brine_str *s, char **out_ptr, int64_t *out_len) {
+    if (!out_ptr || !out_len) {
+        brine_str_release(s);
+        brine_lib_set_err("null output pointer");
+        return 2;
+    }
+    int64_t n = s ? s->len : 0;
+    char *buf = (char *)malloc((size_t)n + 1);
+    if (!buf) {
+        brine_str_release(s);
+        brine_lib_set_err("out of memory");
+        return 3;
+    }
+    if (n > 0) memcpy(buf, s->data, (size_t)n);
+    buf[n] = '\0';
+    brine_str_release(s);
+    *out_ptr = buf;
+    *out_len = n;
+    return 0;
+}
+
+int32_t brine_lib_arr_out(brine_arr *a, int64_t esz, void **out_ptr, int64_t *out_len) {
+    if (!out_ptr || !out_len) {
+        brine_arr_release(a);
+        brine_lib_set_err("null output pointer");
+        return 2;
+    }
+    int64_t n = a ? a->len : 0;
+    size_t bytes = (size_t)(n > 0 ? n : 1) * (size_t)esz;
+    void *buf = malloc(bytes);
+    if (!buf) {
+        brine_arr_release(a);
+        brine_lib_set_err("out of memory");
+        return 3;
+    }
+    if (n > 0) memcpy(buf, a->data, (size_t)n * (size_t)esz);
+    brine_arr_release(a);
+    *out_ptr = buf;
+    *out_len = n;
+    return 0;
+}
+#endif
 
 /* ============================================================ files and processes */
 #ifdef BR_WASM
@@ -5763,6 +6342,77 @@ bool brine_read_stdin(brine_str **out) {
         return false;
     }
     *out = brine_str_new(n ? p : "", n);
+    return true;
+}
+
+bool brine_os_read_stdin_bytes(int64_t n, brine_arr **out, brine_str **err) {
+    if (n < 0) {
+        *err = br_strf("cannot read stdin: negative byte count %lld", (long long)n);
+        return false;
+    }
+    brine_arr *a = brine_arr_new(n, 1, NULL, NULL, "");
+    int64_t got = 0;
+    while (got < n) {
+        int64_t have = br_in.len - br_in.pos;
+        if (have > 0) {
+            int64_t take = n - got;
+            if (take > have) take = have;
+            memcpy((char *)a->data + got, br_in.p + br_in.pos, (size_t)take);
+            br_in.pos += take;
+            got += take;
+            continue;
+        }
+        if (!br_in_fill()) break;
+    }
+    if (br_in.err) {
+        brine_arr_release(a);
+        *err = br_strf("cannot read stdin: %s", strerror(br_in.err));
+        return false;
+    }
+    a->len = got;
+    *out = a;
+    return true;
+}
+
+bool brine_os_write_stdout_bytes(brine_arr *data, brine_str **err) {
+    br_lock(&br_io_mu);
+    fflush(stdout);
+    const char *p = (const char *)data->data;
+    int64_t rem = data->len;
+#ifdef _WIN32
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (h == NULL || h == INVALID_HANDLE_VALUE) {
+        br_unlock(&br_io_mu);
+        *err = br_strf("cannot write stdout: invalid handle");
+        return false;
+    }
+    while (rem > 0) {
+        DWORD chunk = rem > (1 << 28) ? (DWORD)(1 << 28) : (DWORD)rem;
+        DWORD wrote = 0;
+        if (!WriteFile(h, p, chunk, &wrote, NULL)) {
+            br_unlock(&br_io_mu);
+            *err = br_strf("cannot write stdout: write failed");
+            return false;
+        }
+        p += wrote;
+        rem -= (int64_t)wrote;
+    }
+#else
+    while (rem > 0) {
+        ssize_t wrote;
+        do wrote = write(1, p, (size_t)rem);
+        while (wrote < 0 && errno == EINTR);
+        if (wrote < 0) {
+            int e = errno;
+            br_unlock(&br_io_mu);
+            *err = br_strf("cannot write stdout: %s", strerror(e));
+            return false;
+        }
+        p += wrote;
+        rem -= (int64_t)wrote;
+    }
+#endif
+    br_unlock(&br_io_mu);
     return true;
 }
 
@@ -7243,6 +7893,8 @@ float brine_x_f_powf(float a, float b) { return brine_f_powf(a, b); }
 float brine_x_f_atan2f(float y, float x) { return brine_f_atan2f(y, x); }
 float brine_x_f_hypotf(float x, float y) { return brine_f_hypotf(x, y); }
 int64_t brine_x_popcnt_u64(uint64_t x) { return brine_popcnt_u64(x); }
+/* runtime/rt.br's `bswap` (x64.br has it inline) */
+uint64_t brine_x_bswap_u64(uint64_t x) { return __builtin_bswap64(x); }
 int64_t brine_x_clz_u64(uint64_t x) { return brine_clz_u64(x); }
 int64_t brine_x_ctz_u64(uint64_t x) { return brine_ctz_u64(x); }
 int64_t brine_x_popcnt_u128(const brine_u128 *x) { return brine_popcnt_u128(*x); }

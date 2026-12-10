@@ -1,0 +1,70 @@
+static void main__main(void) {
+    int64_t v0, v4, v5, v7, v10, v13, v17, v19, v21, v23, v27;
+    void *v1, *v2, *v3, *v6, *v8, *v9, *v11, *v12, *v15, *v16, *v18, *v20, *v22, *v24, *v25, *v26;
+    uint8_t v14, v28;
+    int64_t n_0;
+    _Alignas(8) uint8_t s1[16];
+    int64_t checksum_2;
+    int64_t flips_3;
+    _Alignas(8) uint8_t s4[24];
+    _Alignas(8) uint8_t s5[24];
+    _Alignas(8) uint8_t s6[24];
+    v0 = (int64_t)11ULL;
+    v1 = (void *)&n_0;
+    *(int64_t *)((char *)v1 + 0) = v0;
+    v2 = (void *)s1;
+    v3 = (void *)&n_0;
+    v4 = *(int64_t *)((char *)v3 + 0);
+    main__fannkuch(v2, v4);
+    v5 = *(int64_t *)((char *)v2 + 0);
+    v6 = (void *)&checksum_2;
+    *(int64_t *)((char *)v6 + 0) = v5;
+    v7 = *(int64_t *)((char *)v2 + 8);
+    v8 = (void *)&flips_3;
+    *(int64_t *)((char *)v8 + 0) = v7;
+    v9 = (void *)&checksum_2;
+    v10 = *(int64_t *)((char *)v9 + 0);
+    v11 = (void *)s4;
+    brine_sb_init(v11);
+    brine_sb_i64(v11, v10);
+    v12 = (void *)&br_caf63c74c8601c8dd;
+    v13 = (int64_t)1ULL;
+    brine_sb_cat(v11, v12, v13);
+    brine_out_sb(v11);
+    v14 = (uint8_t)0ULL;
+    v15 = (void *)s5;
+    brine_sb_init(v15);
+    v16 = (void *)&br_c4447c364f294752a;
+    v17 = (int64_t)12ULL;
+    brine_sb_cat(v15, v16, v17);
+    v18 = (void *)&n_0;
+    v19 = *(int64_t *)((char *)v18 + 0);
+    brine_sb_i64(v15, v19);
+    v20 = (void *)&br_c98f927ae95f9dfb9;
+    v21 = (int64_t)4ULL;
+    brine_sb_cat(v15, v20, v21);
+    v22 = (void *)&flips_3;
+    v23 = *(int64_t *)((char *)v22 + 0);
+    brine_sb_i64(v15, v23);
+    v24 = brine_sb_finish(v15);
+    v25 = (void *)s6;
+    brine_sb_init(v25);
+    brine_sb_str(v25, v24);
+    v26 = (void *)&br_caf63c74c8601c8dd;
+    v27 = (int64_t)1ULL;
+    brine_sb_cat(v25, v26, v27);
+    brine_out_sb(v25);
+    v28 = (uint8_t)0ULL;
+    brine_str_release(v24);
+    return;
+}
+
+int main(int v0, char **v1) {
+    int32_t v2;
+    brine_rt_init(v0, v1);
+    main__main();
+    v2 = (int32_t)0ULL;
+    brine_rt_shutdown();
+    return v2;
+}
+

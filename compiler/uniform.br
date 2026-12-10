@@ -707,7 +707,22 @@ struct Fa:
                     self.block(case_.body, c)
                     out = out.join(self.st())
                 self.restore(out)
-            case StmtKind.While(_, _, _):
+            case StmtKind.LetElse(pat, init, els):
+                let sv = self.expr(init, ctx)
+                let md = pat_dep(
+                    pat,
+                    sv
+                ).at(init.span, "whether this pattern matches may differ between ranks")
+                let c = ctx.join(md)
+                let before = self.st()
+                self.block(els, c)
+                let after_els = self.st()
+                self.restore(before)
+                let bind = self.eff(c)
+                self.bind_pattern(pat, sv.spread(bind))
+                if after_els.live:
+                    self.restore(after_els.join(self.st()))
+            case StmtKind.While(_, _, _, _):
                 self.run_loop(s, ctx, none(), atom(none()))
             case StmtKind.For(_, _, _, iter, _, _, _):
                 let iv = self.expr(iter, ctx)
@@ -798,7 +813,7 @@ struct Fa:
     fn loop_pass(ref self, s: Stmt, ctx: Dep, n: Dep, elem: Val) -> St:
         let saved = self.cont_poison
         match s.kind:
-            case StmtKind.While(cond, _, body):
+            case StmtKind.While(cond, _, _, body):
                 let d = (
                     self.expr(cond, ctx)
                     .flat()
@@ -971,6 +986,14 @@ struct Fa:
                 let xv = self.expr(x, ctx)
                 let n = self.expr(count, ctx).flat()
                 return Val(d=n, parts=[xv])
+            case ExprKind.Quant(_, _, _, it, body):
+                let iv = self.expr(it, ctx)
+                let id = iv.flat()
+                let before = self.st()
+                self.set(e.local, iv.part(0).spread(self.eff(ctx)))
+                let bd = self.expr(body, ctx.join(id)).flat()
+                self.restore(before.join(self.st()))
+                return atom(id.join(bd))
             case ExprKind.Binary(op, l, r):
                 if op == BinOp.And or op == BinOp.Or:
                     # the right side only runs on some ranks if the left side varies
@@ -1004,6 +1027,51 @@ struct Fa:
                 let f = self.expr(els, inner)
                 self.restore(after_t.join(self.st()))
                 return t.join(f).spread(c)
+            case ExprKind.Match(scrut, cases):
+                let sv = self.expr(scrut, ctx)
+                var md = none()
+                for case_ in cases:
+                    md = md.join(pat_dep(case_.pat, sv))
+                md = md.at(scrut.span, "which case runs may differ between ranks")
+                var c = ctx.join(md)
+                var cur = self.st()
+                var out = dead()
+                var res = atom(none())
+                var have_res = false
+                let bind = self.eff(ctx)
+                for case_ in cases:
+                    self.restore(cur)
+                    self.bind_pattern(case_.pat, sv.spread(bind))
+                    match case_.guard:
+                        case Some(g):
+                            let gd = (
+                                self.expr(g, c)
+                                .flat()
+                                .at(g.span, "this condition may differ between ranks")
+                            )
+                            c = c.join(gd)
+                        case None:
+                            pass
+                    cur = self.st()
+                    let n = len(case_.body.stmts)
+                    var av = atom(none())
+                    var has_val = false
+                    if n > 0:
+                        for i in 0..n - 1:
+                            self.stmt(case_.body.stmts[i], c)
+                        match case_.body.stmts[n - 1].kind:
+                            case StmtKind.ExprStmt(tail):
+                                av = self.expr(tail, c)
+                                has_val = true
+                            case _:
+                                self.stmt(case_.body.stmts[n - 1], c)
+                    if self.live and has_val:
+                        let v = av.spread(c)
+                        res = res.join(v) if have_res else v
+                        have_res = true
+                    out = out.join(self.st())
+                self.restore(out)
+                return res
             case ExprKind.Comp(c):
                 return self.comp(c, e.local, None, ctx)
             case ExprKind.ParTuple(elems):
@@ -1032,6 +1100,7 @@ struct Fa:
         # the body runs many times: repeat until nothing changes (it rarely does)
         var start = self.st()
         var f = none()
+        var kdep = none()
         var b = atom(none())
         while true:
             self.restore(start)
@@ -1049,6 +1118,11 @@ struct Fa:
                     pass
             if c.par:
                 self.par += 1
+            match c.key:
+                case Some(ke):
+                    kdep = self.expr(ke, body_ctx).flat()
+                case None:
+                    pass
             if red == Some(Reducer.Any) or red == Some(Reducer.All) or red == Some(Reducer.First):
                 # any/all/first stop early, depending on the values themselves
                 let b0 = self.expr(c.body, body_ctx).flat()
@@ -1069,6 +1143,8 @@ struct Fa:
         self.restore(start)
         if red.is_some():
             return atom(n.join(f).join(b.flat()))
+        if c.key.is_some():
+            return atom(n.join(f).join(kdep).join(b.flat()))
         # a filter changes which element ends up where
         return Val(d=n.join(f), parts=[b.spread(f)])
 
@@ -1108,7 +1184,14 @@ struct Fa:
     # A struct or enum variant built from `args` (by position or by name).
     fn build(ref self, fields: [(str, Ty)], args: [Arg], ctx: Dep) -> Val:
         var parts = [atom(none())] * len(fields)
-        for i, a in enumerate(args):
+        var start = 0
+        if len(args) > 0 and args[0].is_spread:
+            let bv = self.expr(args[0].expr, ctx)
+            for j in 0..len(parts):
+                parts[j] = bv.part(j)
+            start = 1
+        for i in start..len(args):
+            let a = args[i]
             let v = self.expr(a.expr, ctx)
             var k = i
             match a.name:
@@ -1214,6 +1297,11 @@ struct Fa:
                     let pair = Val(d=none(), parts=[atom(none()), vs[0].part(0)])
                     return Val(d=vs[0].d, parts=[pair])
                 return atom(all)
+            case Builtin.Zip:
+                if len(vs) == 2:
+                    let pair = Val(d=none(), parts=[vs[0].part(0), vs[1].part(0)])
+                    return Val(d=vs[0].d.join(vs[1].d), parts=[pair])
+                return atom(all)
             # array methods: the receiver comes first
             case Builtin.Push:
                 if len(vs) == 2:
@@ -1270,7 +1358,9 @@ struct Fa:
                 _
             ) | Builtin.IndexOf | Builtin.Get | Builtin.Remove | Builtin.Keys | Builtin.Values | Builtin.Items:
                 pass
-            case Builtin.Math1(_) | Builtin.Math2(_) | Builtin.Num(_) | Builtin.FromBits:
+            case Builtin.Math1(_) | Builtin.Math2(
+                _
+            ) | Builtin.Num(_) | Builtin.FromBits | Builtin.FromLeBytes | Builtin.FromBeBytes:
                 pass
             case Builtin.ToInt | Builtin.ToFloat | Builtin.IndexFrom:
                 pass

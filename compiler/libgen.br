@@ -1,0 +1,959 @@
+# Shared library export codegen: C ABI wrappers, C11 header (.h), and typed
+# zero-dependency Python 3 module (.py via ctypes) for `export fn` functions.
+from diag import Span, SourceMap
+from types import Ty, IntTy, FloatTy
+from ast import FnDecl, Program
+from info import FnSig, StructInfo, ProgramInfo, TryKind, try_kind, RT
+
+struct ExportItem:
+    f: FnDecl
+    sig: FnSig
+    ok_ty: Ty
+    is_res: bool
+    rule: str
+
+fn collect(prog: Program, info: ProgramInfo, covered: [str]) -> [ExportItem]:
+    var out: [ExportItem] = []
+    for m in prog.modules:
+        if m.name == RT:
+            continue
+        for f in m.fns:
+            if not f.is_export or f.is_extern:
+                continue
+            if f.id < 0 or f.id >= len(info.fns):
+                continue
+            let sig = info.fns[f.id]
+            var is_res = false
+            var ok_ty = sig.ret
+            match try_kind(info, sig.ret):
+                case Some(TryKind.Res(_, _, ok, _)):
+                    is_res = true
+                    ok_ty = ok
+                case _:
+                    pass
+            let rule = covered[f.id] if 0 <= f.id < len(covered) else ""
+            out.push(ExportItem(f=f, sig=sig, ok_ty=ok_ty, is_res=is_res, rule=rule))
+    return out
+
+fn add_struct_ty(t: Ty, ref seen: {int: bool}, ref out: [int]):
+    match t:
+        case Ty.Struct(sid):
+            if sid not in seen:
+                seen[sid] = true
+                out.push(sid)
+        case Ty.Array(Ty.Struct(sid)):
+            if sid not in seen:
+                seen[sid] = true
+                out.push(sid)
+        case _:
+            pass
+
+fn collect_structs(items: [ExportItem]) -> [int]:
+    var seen: {int: bool} = {}
+    var out: [int] = []
+    for item in items:
+        for p in item.sig.params:
+            add_struct_ty(p.ty, ref seen, ref out)
+        add_struct_ty(item.ok_ty, ref seen, ref out)
+    return out
+
+fn snippet(sm: SourceMap, sp: Span) -> str:
+    let src = sm.file(sp.file).text
+    if sp.lo < 0 or sp.hi < sp.lo or sp.hi > len(src):
+        return ""
+    return " ".join(src[sp.lo:sp.hi].strip().lines())
+
+fn c_escape(s: str) -> str:
+    var out = ""
+    for c in s.chars():
+        if c == "\\":
+            out += "\\\\"
+        elif c == "\"":
+            out += "\\\""
+        elif c == "\n":
+            out += "\\n"
+        elif c == "\r":
+            out += "\\r"
+        elif c == "\t":
+            out += "\\t"
+        else:
+            out += c
+    return out
+
+fn py_escape(s: str) -> str:
+    var out = ""
+    for c in s.chars():
+        if c == "\\":
+            out += "\\\\"
+        elif c == "\"":
+            out += "\\\""
+        elif c == "\n":
+            out += "\\n"
+        elif c == "\r":
+            out += "\\r"
+        else:
+            out += c
+    return out
+
+fn c_scalar(t: Ty) -> str:
+    match t:
+        case Ty.Int(IntTy.I8):
+            return "int8_t"
+        case Ty.Int(IntTy.I16):
+            return "int16_t"
+        case Ty.Int(IntTy.I32):
+            return "int32_t"
+        case Ty.Int(IntTy.I64):
+            return "int64_t"
+        case Ty.Int(IntTy.U8):
+            return "uint8_t"
+        case Ty.Int(IntTy.U16):
+            return "uint16_t"
+        case Ty.Int(IntTy.U32):
+            return "uint32_t"
+        case Ty.Int(IntTy.U64):
+            return "uint64_t"
+        case Ty.Float(FloatTy.F32):
+            return "float"
+        case Ty.Float(FloatTy.F64):
+            return "double"
+        case Ty.Bool:
+            return "bool"
+        case _:
+            return "int64_t"
+
+fn c_elem_ty(t: Ty, info: ProgramInfo) -> str:
+    match t:
+        case Ty.Struct(sid):
+            return info.structs[sid].name
+        case _:
+            return c_scalar(t)
+
+fn elem_size(t: Ty) -> int:
+    match t:
+        case Ty.Int(k):
+            return k.bits() / 8
+        case Ty.Float(FloatTy.F32):
+            return 4
+        case Ty.Float(FloatTy.F64):
+            return 8
+        case Ty.Bool:
+            return 1
+        case _:
+            return 8
+
+fn c_elem_size_expr(t: Ty, info: ProgramInfo) -> str:
+    match t:
+        case Ty.Struct(sid):
+            let nm = info.structs[sid].name
+            return f"(int64_t)sizeof({nm})"
+        case _:
+            let sz = elem_size(t)
+            return f"{sz}"
+
+# Exact C11 natural struct layout matching `lower.br`'s `struct_lay`.
+fn struct_layout(si: StructInfo) -> (int, [int]):
+    var off = 0
+    var max_al = 1
+    var offs: [int] = []
+    for _, ft in si.fields:
+        let sz = elem_size(ft)
+        let al = sz
+        if al > max_al:
+            max_al = al
+        let rem = off % al
+        if rem != 0:
+            off += al - rem
+        offs.push(off)
+        off += sz
+    if off == 0:
+        return (1, offs)
+    let rem = off % max_al
+    if rem != 0:
+        off += max_al - rem
+    return (off, offs)
+
+fn emit_c_struct_def(si: StructInfo, with_asserts: bool, sm: SourceMap) -> str:
+    var o = ""
+    if not with_asserts and len(si.invariants) > 0:
+        var docs: [str] = []
+        for inv in si.invariants:
+            docs.push(" * invariant: " + snippet(sm, inv.span))
+        o += "/*\n" + "\n".join(docs) + "\n */\n"
+    o += "typedef struct {\n"
+    for fname, ft in si.fields:
+        o += f"    {c_scalar(ft)} {fname};\n"
+    o += f"\} {si.name};\n"
+    if with_asserts:
+        let (sz, offs) = struct_layout(si)
+        o += f"_Static_assert(sizeof({si.name}) == {sz}, \"brine FFI size mismatch for {si.name}\");\n"
+        for i, fd in enumerate(si.fields):
+            o += f"_Static_assert(offsetof({si.name}, {fd.0}) == {offs[i]}, \"brine FFI offset mismatch for {si.name}.{fd.0}\");\n"
+    o += "\n"
+    return o
+
+fn ctypes_elem(t: Ty, info: ProgramInfo) -> str:
+    match t:
+        case Ty.Int(IntTy.I8):
+            return "ctypes.c_int8"
+        case Ty.Int(IntTy.I16):
+            return "ctypes.c_int16"
+        case Ty.Int(IntTy.I32):
+            return "ctypes.c_int32"
+        case Ty.Int(IntTy.I64):
+            return "ctypes.c_int64"
+        case Ty.Int(IntTy.U8):
+            return "ctypes.c_uint8"
+        case Ty.Int(IntTy.U16):
+            return "ctypes.c_uint16"
+        case Ty.Int(IntTy.U32):
+            return "ctypes.c_uint32"
+        case Ty.Int(IntTy.U64):
+            return "ctypes.c_uint64"
+        case Ty.Float(FloatTy.F32):
+            return "ctypes.c_float"
+        case Ty.Float(FloatTy.F64):
+            return "ctypes.c_double"
+        case Ty.Bool:
+            return "ctypes.c_bool"
+        case Ty.Struct(sid):
+            return info.structs[sid].name
+        case _:
+            return "ctypes.c_int64"
+
+fn py_fmt_code(t: Ty) -> str:
+    match t:
+        case Ty.Int(IntTy.I8):
+            return "b"
+        case Ty.Int(IntTy.I16):
+            return "h"
+        case Ty.Int(IntTy.I32):
+            return "i"
+        case Ty.Int(IntTy.I64):
+            return "q"
+        case Ty.Int(IntTy.U8):
+            return "B"
+        case Ty.Int(IntTy.U16):
+            return "H"
+        case Ty.Int(IntTy.U32):
+            return "I"
+        case Ty.Int(IntTy.U64):
+            return "Q"
+        case Ty.Float(FloatTy.F32):
+            return "f"
+        case Ty.Float(FloatTy.F64):
+            return "d"
+        case Ty.Bool:
+            return "?"
+        case _:
+            return ""
+
+fn py_typestr_expr(t: Ty, info: ProgramInfo) -> str:
+    match t:
+        case Ty.Int(IntTy.I8):
+            return "\"|i1\""
+        case Ty.Int(IntTy.I16):
+            return "_ENDIAN + \"i2\""
+        case Ty.Int(IntTy.I32):
+            return "_ENDIAN + \"i4\""
+        case Ty.Int(IntTy.I64):
+            return "_ENDIAN + \"i8\""
+        case Ty.Int(IntTy.U8):
+            return "\"|u1\""
+        case Ty.Int(IntTy.U16):
+            return "_ENDIAN + \"u2\""
+        case Ty.Int(IntTy.U32):
+            return "_ENDIAN + \"u4\""
+        case Ty.Int(IntTy.U64):
+            return "_ENDIAN + \"u8\""
+        case Ty.Float(FloatTy.F32):
+            return "_ENDIAN + \"f4\""
+        case Ty.Float(FloatTy.F64):
+            return "_ENDIAN + \"f8\""
+        case Ty.Bool:
+            return "\"|b1\""
+        case Ty.Struct(sid):
+            let (sz, _) = struct_layout(info.structs[sid])
+            return f"\"|V{sz}\""
+        case _:
+            return "_ENDIAN + \"i8\""
+
+fn py_scalar_ty(t: Ty, info: ProgramInfo) -> str:
+    match t:
+        case Ty.Int(_):
+            return "int"
+        case Ty.Float(_):
+            return "float"
+        case Ty.Bool:
+            return "bool"
+        case Ty.Struct(sid):
+            return info.structs[sid].name
+        case _:
+            return "object"
+
+fn py_default_val(t: Ty) -> str:
+    match t:
+        case Ty.Float(_):
+            return "0.0"
+        case Ty.Bool:
+            return "False"
+        case _:
+            return "0"
+
+fn py_type_in(t: Ty, info: ProgramInfo) -> str:
+    match t:
+        case Ty.Int(_):
+            return "int"
+        case Ty.Float(_):
+            return "float"
+        case Ty.Bool:
+            return "bool"
+        case Ty.Str:
+            return "str"
+        case Ty.Struct(sid):
+            return info.structs[sid].name
+        case Ty.Array(Ty.Int(IntTy.U8)):
+            return "bytes | bytearray | Sequence[int]"
+        case Ty.Array(elem):
+            return "Sequence[" + py_scalar_ty(elem, info) + "]"
+        case _:
+            return "object"
+
+fn py_type_out(t: Ty, info: ProgramInfo) -> str:
+    match t:
+        case Ty.Unit:
+            return "None"
+        case Ty.Int(_):
+            return "int"
+        case Ty.Float(_):
+            return "float"
+        case Ty.Bool:
+            return "bool"
+        case Ty.Str:
+            return "str"
+        case Ty.Struct(sid):
+            return info.structs[sid].name
+        case Ty.Array(Ty.Int(IntTy.U8)):
+            return "bytes"
+        case Ty.Array(elem):
+            return "BrineArray[" + py_scalar_ty(elem, info) + "]"
+        case _:
+            return "object"
+
+fn c_sig_params(item: ExportItem, info: ProgramInfo) -> str:
+    var ps: [str] = []
+    for p in item.sig.params:
+        match p.ty:
+            case Ty.Str:
+                ps.push(f"const char *{p.name}_ptr")
+                ps.push(f"int64_t {p.name}_len")
+            case Ty.Array(elem):
+                ps.push(f"const {c_elem_ty(elem, info)} *{p.name}_ptr")
+                ps.push(f"int64_t {p.name}_len")
+            case _:
+                ps.push(f"{c_elem_ty(p.ty, info)} {p.name}")
+    match item.ok_ty:
+        case Ty.Unit:
+            pass
+        case Ty.Str:
+            ps.push("char **out_ptr")
+            ps.push("int64_t *out_len")
+        case Ty.Array(elem):
+            ps.push(f"{c_elem_ty(elem, info)} **out_ptr")
+            ps.push("int64_t *out_len")
+        case _:
+            ps.push(f"{c_elem_ty(item.ok_ty, info)} *out_val")
+    if len(ps) == 0:
+        return "void"
+    return ", ".join(ps)
+
+fn emit_inv_cleanup(managed_strs: [str]) -> str:
+    var o = ""
+    for vn in managed_strs:
+        o += f"        if ({vn}) \{ brine_str_release({vn}); {vn} = NULL; \}\n"
+    o += "        brine_lib_armed = 0;\n"
+    o += "        return 2;\n"
+    return o
+
+# Emits C ABI wrapper functions appended to the lowered C translation unit.
+fn emit_wrappers_c(items: [ExportItem], info: ProgramInfo, sm: SourceMap) -> str:
+    var o = "\n/* ---- brine library export wrappers ---- */\n"
+    let sids = collect_structs(items)
+    for sid in sids:
+        o += emit_c_struct_def(info.structs[sid], true, sm)
+    for item in items:
+        let name = item.f.name
+        let sig = item.sig
+        let params_c = c_sig_params(item, info)
+        o += f"BRINE_EXPORT int32_t {name}({params_c}) \{\n"
+        o += "    brine_lib_init();\n"
+        o += "    brine_lib_clear_err();\n"
+        # Output pointer checks before touching runtime state
+        match item.ok_ty:
+            case Ty.Unit:
+                pass
+            case Ty.Str | Ty.Array(_):
+                o += "    if (!out_ptr || !out_len) { brine_lib_set_err(\"null output pointer\"); return 2; }\n"
+                o += "    *out_ptr = NULL;\n"
+                o += "    *out_len = 0;\n"
+            case _:
+                o += "    if (!out_val) { brine_lib_set_err(\"null output pointer\"); return 2; }\n"
+        # Declare volatile managed string handles and stack-allocated zero-copy array views
+        var managed_strs: [str] = []
+        for i, p in enumerate(sig.params):
+            match p.ty:
+                case Ty.Str:
+                    let vn = f"br_in_{i}"
+                    o += f"    brine_str *volatile {vn} = NULL;\n"
+                    managed_strs.push(vn)
+                case Ty.Array(_):
+                    let vn = f"br_view_{i}"
+                    o += f"    brine_arr {vn};\n"
+                case _:
+                    pass
+        # Output/error locals for `__brine_exp_call_<name>`
+        match item.ok_ty:
+            case Ty.Unit:
+                pass
+            case Ty.Str:
+                o += "    brine_str *br_ok = NULL;\n"
+            case Ty.Array(_):
+                o += "    brine_arr *br_ok = NULL;\n"
+            case Ty.Struct(sid):
+                let sn = info.structs[sid].name
+                o += f"    {sn} br_ok = \{0\};\n"
+            case _:
+                o += f"    {c_scalar(item.ok_ty)} br_ok = 0;\n"
+        if item.is_res:
+            o += "    brine_str *br_err = NULL;\n"
+        # Panic guard (`setjmp`)
+        o += "    if (setjmp(brine_lib_jmp) != 0) {\n"
+        o += "        brine_lib_armed = 0;\n"
+        for vn in managed_strs:
+            o += f"        if ({vn}) brine_str_release({vn});\n"
+        o += "        return 3;\n"
+        o += "    }\n"
+        o += "    brine_lib_armed = 1;\n"
+        # Marshal input strings, zero-copy array views, and enforce struct invariants
+        var call_args: [str] = []
+        for i, p in enumerate(sig.params):
+            match p.ty:
+                case Ty.Str:
+                    let vn = f"br_in_{i}"
+                    let pn = c_escape(p.name)
+                    o += f"    {vn} = brine_lib_str_in({p.name}_ptr, {p.name}_len, \"{pn}\");\n"
+                    o += f"    if (!{vn}) \{\n"
+                    o += emit_inv_cleanup(managed_strs)
+                    o += "    }\n"
+                    call_args.push(vn)
+                case Ty.Struct(sid):
+                    let si = info.structs[sid]
+                    if len(si.invariants) > 0:
+                        let pn = c_escape(p.name)
+                        var istrs: [str] = []
+                        for inv in si.invariants:
+                            istrs.push("\"" + c_escape(snippet(sm, inv.span)) + "\"")
+                        let ilist = ", ".join(istrs)
+                        o += f"    \{\n"
+                        o += f"        int64_t br_inv = __brine_exp_inv_{si.c_name}((void *)&{p.name});\n"
+                        o += "        if (br_inv != 0) {\n"
+                        o += f"            static const char *const br_invs[] = \{{ilist}\};\n"
+                        o += f"            brine_lib_set_err(\"invariant failed for `{c_escape(si.name)}` parameter `{pn}` in `{c_escape(name)}`: %s\", br_invs[br_inv - 1]);\n"
+                        for vn in managed_strs:
+                            o += f"            if ({vn}) \{ brine_str_release({vn}); {vn} = NULL; \}\n"
+                        o += "            brine_lib_armed = 0;\n"
+                        o += "            return 2;\n"
+                        o += "        }\n"
+                        o += "    }\n"
+                    call_args.push(f"(void *)&{p.name}")
+                case Ty.Array(elem):
+                    let vn = f"br_view_{i}"
+                    let pn = c_escape(p.name)
+                    let esz = c_elem_size_expr(elem, info)
+                    o += f"    if (!brine_lib_arr_view(&{vn}, {p.name}_ptr, {p.name}_len, {esz}, \"{pn}\")) \{\n"
+                    o += emit_inv_cleanup(managed_strs)
+                    o += "    }\n"
+                    match elem:
+                        case Ty.Struct(sid):
+                            let si = info.structs[sid]
+                            if len(si.invariants) > 0:
+                                var istrs: [str] = []
+                                for inv in si.invariants:
+                                    istrs.push("\"" + c_escape(snippet(sm, inv.span)) + "\"")
+                                let ilist = ", ".join(istrs)
+                                o += f"    for (int64_t br_i = 0; br_i < {p.name}_len; br_i++) \{\n"
+                                o += f"        int64_t br_inv = __brine_exp_inv_{si.c_name}((void *)({p.name}_ptr + br_i));\n"
+                                o += "        if (br_inv != 0) {\n"
+                                o += f"            static const char *const br_invs[] = \{{ilist}\};\n"
+                                o += f"            brine_lib_set_err(\"invariant failed for `{c_escape(si.name)}` element %lld of `{pn}` in `{c_escape(name)}`: %s\", (long long)br_i, br_invs[br_inv - 1]);\n"
+                                for mvn in managed_strs:
+                                    o += f"            if ({mvn}) \{ brine_str_release({mvn}); {mvn} = NULL; \}\n"
+                                o += "            brine_lib_armed = 0;\n"
+                                o += "            return 2;\n"
+                                o += "        }\n"
+                                o += "    }\n"
+                        case _:
+                            pass
+                    call_args.push(f"&{vn}")
+                case _:
+                    call_args.push(p.name)
+        # Runtime `requires` boundary check
+        if len(item.f.requires) > 0:
+            let req_args = ", ".join(call_args)
+            o += f"    int64_t br_req = __brine_exp_req_{name}({req_args});\n"
+            o += "    if (br_req != 0) {\n"
+            var rstrs: [str] = []
+            for r in item.f.requires:
+                rstrs.push("\"" + c_escape(snippet(sm, r.span)) + "\"")
+            let rlist = ", ".join(rstrs)
+            o += f"        static const char *const br_reqs[] = \{{rlist}\};\n"
+            o += f"        brine_lib_set_err(\"precondition failed in `{c_escape(name)}`: %s\", br_reqs[br_req - 1]);\n"
+            o += emit_inv_cleanup(managed_strs)
+            o += "    }\n"
+        # Call into lowered export dispatcher
+        var disp_args = call_args
+        if item.ok_ty != Ty.Unit:
+            disp_args.push("(void *)&br_ok")
+        if item.is_res:
+            disp_args.push("(void *)&br_err")
+        let dlist = ", ".join(disp_args)
+        o += f"    int32_t br_st = __brine_exp_call_{name}({dlist});\n"
+        # Release input string handles immediately
+        for vn in managed_strs:
+            o += f"    if ({vn}) \{ brine_str_release({vn}); {vn} = NULL; \}\n"
+        # Marshal return value or error string
+        o += "    if (br_st == 0) {\n"
+        match item.ok_ty:
+            case Ty.Unit:
+                pass
+            case Ty.Str:
+                o += "        br_st = brine_lib_str_out(br_ok, out_ptr, out_len);\n"
+            case Ty.Array(elem):
+                let esz = c_elem_size_expr(elem, info)
+                o += f"        br_st = brine_lib_arr_out(br_ok, {esz}, (void **)out_ptr, out_len);\n"
+            case _:
+                o += "        *out_val = br_ok;\n"
+        if item.is_res:
+            o += "    } else if (br_st == 1) {\n"
+            o += "        brine_lib_set_err_n(br_err->data, br_err->len);\n"
+            o += "        brine_str_release(br_err);\n"
+        o += "    }\n"
+        o += "    brine_lib_armed = 0;\n"
+        o += "    return br_st;\n"
+        o += "}\n\n"
+    return o
+
+fn guard_ident(name: str) -> str:
+    var out = ""
+    for c in name.upper().chars():
+        if c.is_alpha() or c.is_digit():
+            out += c
+        else:
+            out += "_"
+    return "BRINE_LIB_" + out + "_H"
+
+# Emits a clean, documented C11 header file (`<stem>.h`).
+fn emit_header(lib_name: str, items: [ExportItem], info: ProgramInfo, sm: SourceMap) -> str:
+    let g = guard_ident(lib_name)
+    var o = f"/* Generated by brine — verified native library header for `{lib_name}`. */\n"
+    o += f"#ifndef {g}\n#define {g}\n\n"
+    o += "#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n\n"
+    o += "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"
+    o += "/* Status codes returned by every exported function. */\n"
+    o += "#define BRINE_OK 0\n"
+    o += "#define BRINE_ERR 1\n"
+    o += "#define BRINE_PRECONDITION_FAILED 2\n"
+    o += "#define BRINE_PANIC 3\n\n"
+    o += "/* Thread-local error message from the last non-zero status on this thread. */\n"
+    o += "const char *brine_lib_last_error(void);\n"
+    o += "/* Free any array or string buffer returned via an out_ptr parameter. */\n"
+    o += "void brine_lib_free(void *ptr);\n\n"
+    let sids = collect_structs(items)
+    for sid in sids:
+        o += emit_c_struct_def(info.structs[sid], false, sm)
+    for item in items:
+        var docs: [str] = []
+        if item.rule != "":
+            docs.push(
+                f" * Verified under RULES.br rule \"{item.rule}\" (panic-free & terminating)."
+            )
+        for r in item.f.requires:
+            docs.push(" * requires:  " + snippet(sm, r.span))
+        for e in item.f.ensures:
+            docs.push(" * ensures:   " + snippet(sm, e.span))
+        if len(item.f.decreases) > 0:
+            let ds = ", ".join([snippet(sm, d.span) for d in item.f.decreases])
+            docs.push(" * decreases: " + ds)
+        if len(docs) > 0:
+            o += "/*\n" + "\n".join(docs) + "\n */\n"
+        o += f"int32_t {item.f.name}({c_sig_params(item, info)});\n\n"
+    o += "#ifdef __cplusplus\n}\n#endif\n\n"
+    o += f"#endif /* {g} */\n"
+    return o
+
+# Emits a zero-dependency, PEP-484 typed Python 3 ctypes wrapper (`<stem>.py`).
+fn emit_python(
+    lib_name: str,
+    shared_filename: str,
+    items: [ExportItem],
+    info: ProgramInfo,
+    sm: SourceMap
+) -> str:
+    var o = f"\"\"\"Generated by brine — verified native library bindings for `{lib_name}`.\"\"\"\n"
+    o += "from __future__ import annotations\n\n"
+    o += "import array\nimport ctypes\nimport os\nimport sys\nfrom collections.abc import Sequence as _AbcSequence\nfrom pathlib import Path\nfrom typing import Generic, Sequence, TypeVar\n\n"
+    o += f"_LIB_NAME = \"{py_escape(shared_filename)}\"\n"
+    o += "_ENDIAN = \"<\" if sys.byteorder == \"little\" else \">\"\n"
+    o += "_T = TypeVar(\"_T\")\n\n\n"
+    o += "def _load_library() -> ctypes.CDLL:\n"
+    o += "    here = Path(__file__).resolve().parent\n"
+    o += "    lib_path = here / _LIB_NAME\n"
+    o += "    if not lib_path.exists():\n"
+    o += "        raise FileNotFoundError(f\"brine shared library not found: {lib_path}\")\n"
+    o += "    if sys.platform == \"win32\" and hasattr(os, \"add_dll_directory\"):\n"
+    o += "        os.add_dll_directory(str(here))\n"
+    o += "    return ctypes.CDLL(str(lib_path))\n\n\n"
+    o += "_lib = _load_library()\n"
+    o += "_lib.brine_lib_last_error.argtypes = []\n"
+    o += "_lib.brine_lib_last_error.restype = ctypes.c_char_p\n"
+    o += "_lib.brine_lib_free.argtypes = [ctypes.c_void_p]\n"
+    o += "_lib.brine_lib_free.restype = None\n\n\n"
+    o += "class BrineArray(_AbcSequence, Generic[_T]):\n"
+    o += "    \"\"\"Zero-copy native buffer returned by brine.\n\n"
+    o += "    Implements Sequence (`len`, indexing, slicing, iteration, equality with\n"
+    o += "    list/tuple), PEP 688 `memoryview(arr)` (Python 3.12+), zero-copy\n"
+    o += "    `numpy.asarray(arr)` via `__array_interface__`, and `with arr:` / `.close()`.\n"
+    o += "    \"\"\"\n"
+    o += "    __slots__ = (\"_ptr\", \"_addr\", \"_len\", \"_ctype\", \"_fmt\", \"_typestr\", \"_view\", \"_is_struct\")\n\n"
+    o += "    def __init__(self, ptr, length: int, ctype, fmt: str, typestr: str) -> None:\n"
+    o += "        self._ptr = ptr\n"
+    o += "        self._addr = ctypes.cast(ptr, ctypes.c_void_p).value if ptr else 0\n"
+    o += "        self._len = length\n"
+    o += "        self._ctype = ctype\n"
+    o += "        self._fmt = fmt\n"
+    o += "        self._typestr = typestr\n"
+    o += "        self._is_struct = issubclass(ctype, ctypes.Structure)\n"
+    o += "        self._view = (\n"
+    o += "            ctypes.cast(ptr, ctypes.POINTER(ctype * length)).contents\n"
+    o += "            if (ptr and length > 0)\n"
+    o += "            else (ctype * 0)()\n"
+    o += "        )\n\n"
+    o += "    def close(self) -> None:\n"
+    o += "        if self._addr:\n"
+    o += "            addr = self._addr\n"
+    o += "            self._addr = 0\n"
+    o += "            self._ptr = None\n"
+    o += "            self._len = 0\n"
+    o += "            self._view = (self._ctype * 0)()\n"
+    o += "            _lib.brine_lib_free(ctypes.c_void_p(addr))\n\n"
+    o += "    def __del__(self) -> None:\n"
+    o += "        try:\n"
+    o += "            self.close()\n"
+    o += "        except Exception:\n"
+    o += "            pass\n\n"
+    o += "    def __enter__(self) -> \"BrineArray[_T]\":\n"
+    o += "        return self\n\n"
+    o += "    def __exit__(self, *args) -> None:\n"
+    o += "        self.close()\n\n"
+    o += "    def __len__(self) -> int:\n"
+    o += "        return self._len\n\n"
+    o += "    def _copy_elem(self, elem):\n"
+    o += "        if self._is_struct:\n"
+    o += "            return self._ctype.from_buffer_copy(elem)\n"
+    o += "        return elem\n\n"
+    o += "    def __getitem__(self, index):\n"
+    o += "        if isinstance(index, slice):\n"
+    o += "            if self._is_struct:\n"
+    o += "                return [self._ctype.from_buffer_copy(x) for x in self._view[index]]\n"
+    o += "            return list(self._view[index])\n"
+    o += "        if index < 0:\n"
+    o += "            index += self._len\n"
+    o += "        if index < 0 or index >= self._len:\n"
+    o += "            raise IndexError(\"BrineArray index out of range\")\n"
+    o += "        return self._copy_elem(self._view[index])\n\n"
+    o += "    def __iter__(self):\n"
+    o += "        if self._is_struct:\n"
+    o += "            return (self._ctype.from_buffer_copy(x) for x in self._view)\n"
+    o += "        return iter(self._view)\n\n"
+    o += "    def tolist(self) -> list[_T]:\n"
+    o += "        if self._is_struct:\n"
+    o += "            return [self._ctype.from_buffer_copy(x) for x in self._view]\n"
+    o += "        return list(self._view)\n\n"
+    o += "    def __eq__(self, other: object) -> bool:\n"
+    o += "        if isinstance(other, BrineArray):\n"
+    o += "            return self._len == other._len and all(a == b for a, b in zip(self._view, other._view))\n"
+    o += "        if isinstance(other, (list, tuple)):\n"
+    o += "            return self._len == len(other) and all(a == b for a, b in zip(self._view, other))\n"
+    o += "        return NotImplemented\n\n"
+    o += "    def __repr__(self) -> str:\n"
+    o += "        if self._len <= 16:\n"
+    o += "            return f\"BrineArray({self.tolist()!r})\"\n"
+    o += "        head = \", \".join(repr(self[i]) for i in range(4))\n"
+    o += "        tail = \", \".join(repr(self[i]) for i in range(self._len - 2, self._len))\n"
+    o += "        return f\"BrineArray([{head}, ..., {tail}], len={self._len})\"\n\n"
+    o += "    def __buffer__(self, flags: int) -> memoryview:\n"
+    o += "        if self._len == 0:\n"
+    o += "            mv = memoryview(bytearray(0))\n"
+    o += "            return mv.cast(self._fmt) if self._fmt else mv\n"
+    o += "        mv = memoryview(self._view)\n"
+    o += "        if self._fmt:\n"
+    o += "            return mv.cast(\"B\").cast(self._fmt)\n"
+    o += "        return mv.cast(\"B\")\n\n"
+    o += "    @property\n"
+    o += "    def __array_interface__(self) -> dict:\n"
+    o += "        return {\n"
+    o += "            \"shape\": (self._len,),\n"
+    o += "            \"typestr\": self._typestr,\n"
+    o += "            \"data\": (self._addr, False),\n"
+    o += "            \"version\": 3,\n"
+    o += "        }\n\n\n"
+    o += "def _last_error() -> str:\n"
+    o += "    raw = _lib.brine_lib_last_error()\n"
+    o += "    return raw.decode(\"utf-8\", errors=\"replace\") if raw else \"brine call failed\"\n\n\n"
+    o += "def _check_status(rc: int) -> None:\n"
+    o += "    if rc == 0:\n"
+    o += "        return\n"
+    o += "    msg = _last_error()\n"
+    o += "    if rc in (1, 2):\n"
+    o += "        raise ValueError(msg)\n"
+    o += "    raise RuntimeError(msg)\n\n\n"
+    o += "def _as_c_array(seq, ctype, fmt: str):\n"
+    o += "    if isinstance(seq, BrineArray) and seq._ctype is ctype:\n"
+    o += "        if seq._len == 0:\n"
+    o += "            return ctypes.POINTER(ctype)(), 0, seq\n"
+    o += "        return seq._ptr, seq._len, seq\n"
+    o += "    if isinstance(seq, bytes) and ctype is ctypes.c_uint8:\n"
+    o += "        n = len(seq)\n"
+    o += "        if n == 0:\n"
+    o += "            return ctypes.POINTER(ctype)(), 0, seq\n"
+    o += "        return ctypes.cast(ctypes.c_char_p(seq), ctypes.POINTER(ctype)), n, seq\n"
+    o += "    if fmt:\n"
+    o += "        try:\n"
+    o += "            mv = memoryview(seq)\n"
+    o += "        except TypeError:\n"
+    o += "            mv = None\n"
+    o += "        if mv is not None and mv.ndim == 1 and mv.c_contiguous and mv.itemsize == ctypes.sizeof(ctype):\n"
+    o += "            mv_fmt = mv.format.lstrip(\"=<>@!\")\n"
+    o += "            same_fmt = mv_fmt == fmt or (fmt == \"q\" and mv_fmt == \"l\") or (fmt == \"Q\" and mv_fmt == \"L\")\n"
+    o += "            if same_fmt:\n"
+    o += "                n = len(mv)\n"
+    o += "                if n == 0:\n"
+    o += "                    return ctypes.POINTER(ctype)(), 0, mv\n"
+    o += "                if not mv.readonly:\n"
+    o += "                    buf = (ctype * n).from_buffer(mv)\n"
+    o += "                    return ctypes.cast(buf, ctypes.POINTER(ctype)), n, (mv, buf)\n"
+    o += "                buf = (ctype * n).from_buffer_copy(mv)\n"
+    o += "                return ctypes.cast(buf, ctypes.POINTER(ctype)), n, buf\n"
+    o += "        if fmt != \"?\":\n"
+    o += "            arr = array.array(fmt, seq)\n"
+    o += "            n = len(arr)\n"
+    o += "            if n == 0:\n"
+    o += "                return ctypes.POINTER(ctype)(), 0, arr\n"
+    o += "            buf = (ctype * n).from_buffer(arr)\n"
+    o += "            return ctypes.cast(buf, ctypes.POINTER(ctype)), n, (arr, buf)\n"
+    o += "    items = list(seq)\n"
+    o += "    n = len(items)\n"
+    o += "    if n == 0:\n"
+    o += "        return ctypes.POINTER(ctype)(), 0, None\n"
+    o += "    buf = (ctype * n)(*items)\n"
+    o += "    return ctypes.cast(buf, ctypes.POINTER(ctype)), n, buf\n\n"
+
+    # Emit ctypes.Structure classes for exported flat structs
+    let sids = collect_structs(items)
+    for sid in sids:
+        let si = info.structs[sid]
+        o += f"\nclass {si.name}(ctypes.Structure):\n"
+        if len(si.invariants) > 0:
+            var ilines: [str] = []
+            for inv in si.invariants:
+                ilines.push("invariant: " + py_escape(snippet(sm, inv.span)))
+            o += "    \"\"\"" + "\n    ".join(ilines) + "\"\"\"\n"
+        o += "    _fields_ = [\n"
+        for fname, ft in si.fields:
+            o += f"        (\"{fname}\", {ctypes_elem(ft, info)}),\n"
+        o += "    ]\n\n"
+        var init_ps: [str] = ["self"]
+        var super_args: [str] = []
+        var repr_parts: [str] = []
+        var eq_l: [str] = []
+        var eq_r: [str] = []
+        for fname, ft in si.fields:
+            let pt = py_scalar_ty(ft, info)
+            let dv = py_default_val(ft)
+            init_ps.push(f"{fname}: {pt} = {dv}")
+            super_args.push(f"{fname}={fname}")
+            repr_parts.push(f"{fname}=\{self.{fname}!r\}")
+            eq_l.push(f"self.{fname}")
+            eq_r.push(f"other.{fname}")
+        let init_sig = ", ".join(init_ps)
+        let sup = ", ".join(super_args)
+        let rep = ", ".join(repr_parts)
+        let eql = ", ".join(eq_l)
+        let eqr = ", ".join(eq_r)
+        o += f"    def __init__({init_sig}) -> None:\n"
+        o += f"        super().__init__({sup})\n\n"
+        o += "    def __repr__(self) -> str:\n"
+        o += f"        return f\"{si.name}({rep})\"\n\n"
+        o += "    def __eq__(self, other: object) -> bool:\n"
+        o += f"        if not isinstance(other, {si.name}):\n"
+        o += "            return NotImplemented\n"
+        o += f"        return ({eql},) == ({eqr},)\n\n"
+
+    # Bind ctypes prototypes
+    for item in items:
+        let name = item.f.name
+        var ats: [str] = []
+        for p in item.sig.params:
+            match p.ty:
+                case Ty.Str:
+                    ats.push("ctypes.c_char_p")
+                    ats.push("ctypes.c_int64")
+                case Ty.Array(elem):
+                    ats.push(f"ctypes.POINTER({ctypes_elem(elem, info)})")
+                    ats.push("ctypes.c_int64")
+                case _:
+                    ats.push(ctypes_elem(p.ty, info))
+        match item.ok_ty:
+            case Ty.Unit:
+                pass
+            case Ty.Str:
+                ats.push("ctypes.POINTER(ctypes.c_void_p)")
+                ats.push("ctypes.POINTER(ctypes.c_int64)")
+            case Ty.Array(elem):
+                ats.push(f"ctypes.POINTER(ctypes.POINTER({ctypes_elem(elem, info)}))")
+                ats.push("ctypes.POINTER(ctypes.c_int64)")
+            case _:
+                ats.push(f"ctypes.POINTER({ctypes_elem(item.ok_ty, info)})")
+        let at_list = ", ".join(ats)
+        o += f"_lib.{name}.argtypes = [{at_list}]\n"
+        o += f"_lib.{name}.restype = ctypes.c_int32\n"
+    o += "\n"
+
+    # Emit Python functions
+    for item in items:
+        let name = item.f.name
+        var py_ps: [str] = []
+        for p in item.sig.params:
+            py_ps.push(f"{p.name}: {py_type_in(p.ty, info)}")
+        let sig_str = ", ".join(py_ps)
+        let ret_str = py_type_out(item.ok_ty, info)
+        o += f"\ndef {name}({sig_str}) -> {ret_str}:\n"
+        var dlines: [str] = []
+        if item.rule != "":
+            dlines.push(
+                f"Verified under RULES.br rule \"{py_escape(item.rule)}\" (panic-free & terminating)."
+            )
+        for r in item.f.requires:
+            dlines.push("requires: " + py_escape(snippet(sm, r.span)))
+        for e in item.f.ensures:
+            dlines.push("ensures: " + py_escape(snippet(sm, e.span)))
+        if len(item.f.decreases) > 0:
+            let ds = ", ".join([py_escape(snippet(sm, d.span)) for d in item.f.decreases])
+            dlines.push("decreases: " + ds)
+        if len(dlines) > 0:
+            o += "    \"\"\"" + "\n    ".join(dlines) + "\"\"\"\n"
+        var cargs: [str] = []
+        var keep: [str] = []
+        for i, p in enumerate(item.sig.params):
+            match p.ty:
+                case Ty.Str:
+                    let bn = f"_s{i}"
+                    o += f"    {bn} = {p.name}.encode(\"utf-8\")\n"
+                    cargs.push(bn)
+                    cargs.push(f"len({bn})")
+                case Ty.Array(elem):
+                    let pn = f"_p{i}"
+                    let ln = f"_n{i}"
+                    let kn = f"_k{i}"
+                    let ct = ctypes_elem(elem, info)
+                    let fc = py_fmt_code(elem)
+                    o += f"    {pn}, {ln}, {kn} = _as_c_array({p.name}, {ct}, \"{fc}\")\n"
+                    cargs.push(pn)
+                    cargs.push(ln)
+                    keep.push(kn)
+                case _:
+                    cargs.push(p.name)
+        match item.ok_ty:
+            case Ty.Unit:
+                let call = ", ".join(cargs)
+                o += f"    _check_status(_lib.{name}({call}))\n"
+                if len(keep) > 0:
+                    o += "    _ = (" + ", ".join(keep) + ",)\n"
+                o += "    return None\n"
+            case Ty.Str:
+                o += "    _out_ptr = ctypes.c_void_p()\n"
+                o += "    _out_len = ctypes.c_int64(0)\n"
+                cargs.push("ctypes.byref(_out_ptr)")
+                cargs.push("ctypes.byref(_out_len)")
+                let call = ", ".join(cargs)
+                o += "    try:\n"
+                o += f"        _check_status(_lib.{name}({call}))\n"
+                if len(keep) > 0:
+                    o += "        _ = (" + ", ".join(keep) + ",)\n"
+                o += "        if _out_len.value == 0:\n"
+                o += "            return \"\"\n"
+                o += "        return ctypes.string_at(_out_ptr.value, _out_len.value).decode(\"utf-8\")\n"
+                o += "    finally:\n"
+                o += "        if _out_ptr.value:\n"
+                o += "            _lib.brine_lib_free(_out_ptr)\n"
+            case Ty.Array(elem):
+                let ct = ctypes_elem(elem, info)
+                o += f"    _out_ptr = ctypes.POINTER({ct})()\n"
+                o += "    _out_len = ctypes.c_int64(0)\n"
+                cargs.push("ctypes.byref(_out_ptr)")
+                cargs.push("ctypes.byref(_out_len)")
+                let call = ", ".join(cargs)
+                if elem == Ty.Int(IntTy.U8):
+                    o += "    try:\n"
+                    o += f"        _check_status(_lib.{name}({call}))\n"
+                    if len(keep) > 0:
+                        o += "        _ = (" + ", ".join(keep) + ",)\n"
+                    o += "        n = _out_len.value\n"
+                    o += "        if n == 0:\n"
+                    o += "            return b\"\"\n"
+                    o += "        return ctypes.string_at(_out_ptr, n)\n"
+                    o += "    finally:\n"
+                    o += "        if _out_ptr:\n"
+                    o += "            _lib.brine_lib_free(ctypes.cast(_out_ptr, ctypes.c_void_p))\n"
+                else:
+                    let fc = py_fmt_code(elem)
+                    let ts = py_typestr_expr(elem, info)
+                    o += f"    _check_status(_lib.{name}({call}))\n"
+                    if len(keep) > 0:
+                        o += "    _ = (" + ", ".join(keep) + ",)\n"
+                    o += "    n = _out_len.value\n"
+                    o += "    if n == 0:\n"
+                    o += "        if _out_ptr:\n"
+                    o += "            _lib.brine_lib_free(ctypes.cast(_out_ptr, ctypes.c_void_p))\n"
+                    o += f"        return BrineArray(None, 0, {ct}, \"{fc}\", {ts})\n"
+                    o += f"    return BrineArray(_out_ptr, n, {ct}, \"{fc}\", {ts})\n"
+            case Ty.Struct(_):
+                let ct = ctypes_elem(item.ok_ty, info)
+                o += f"    _out = {ct}()\n"
+                cargs.push("ctypes.byref(_out)")
+                let call = ", ".join(cargs)
+                o += f"    _check_status(_lib.{name}({call}))\n"
+                if len(keep) > 0:
+                    o += "    _ = (" + ", ".join(keep) + ",)\n"
+                o += "    return _out\n"
+            case _:
+                let ct = ctypes_elem(item.ok_ty, info)
+                o += f"    _out = {ct}()\n"
+                cargs.push("ctypes.byref(_out)")
+                let call = ", ".join(cargs)
+                o += f"    _check_status(_lib.{name}({call}))\n"
+                if len(keep) > 0:
+                    o += "    _ = (" + ", ".join(keep) + ",)\n"
+                if item.ok_ty == Ty.Bool:
+                    o += "    return bool(_out.value)\n"
+                else:
+                    o += "    return _out.value\n"
+
+    var exports: [str] = ["\"BrineArray\""]
+    for sid in sids:
+        exports.push("\"" + info.structs[sid].name + "\"")
+    for item in items:
+        exports.push("\"" + item.f.name + "\"")
+    let all_names = ", ".join(exports)
+    o += f"\n__all__ = [{all_names}]\n"
+    return o

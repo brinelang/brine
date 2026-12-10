@@ -1,0 +1,271 @@
+# Probabilistic data structures for shard pruning and cardinality/frequency estimation:
+# - Blocked Bloom filter (panic-free, pure, serializable)
+# - Count-Min Sketch (heavy-hitter / frequency upper bound)
+# - Linear-counting / register-based HyperLogLog-lite sketch
+# Pure and panic-free (`proven bloom`, `effects bloom: none`).
+from rules.spec import CodecError
+import codec
+import partition
+
+const BLOOM_MAGIC: u32 = 0x424c4d31
+const MAX_BLOOM_BYTES = 65536
+const MAX_BLOOM_HASHES = 16
+
+struct BloomFilter:
+    bits: [u8]
+    num_bits: int
+    num_hashes: int
+    inserted: int
+
+    invariant 1 <= len(self.bits) <= 65536
+    invariant self.num_bits == len(self.bits) * 8
+    invariant 1 <= self.num_hashes <= 16
+    invariant 0 <= self.inserted <= 1000000000
+
+    fn set_bit(ref self, bit_idx: int):
+        requires 0 <= bit_idx < self.num_bits
+        let byte_idx = bit_idx / 8
+        let bit_off = bit_idx % 8
+        let mask = u8(1) << bit_off
+        self.bits[byte_idx] = self.bits[byte_idx] | mask
+
+    fn get_bit(self, bit_idx: int) -> bool:
+        requires 0 <= bit_idx < self.num_bits
+        let byte_idx = bit_idx / 8
+        let bit_off = bit_idx % 8
+        let mask = u8(1) << bit_off
+        return (self.bits[byte_idx] & mask) != u8(0)
+
+    fn add_hash(ref self, h1: u64, h2: u64):
+        let nb = u64(self.num_bits)
+        let stride = h2 | u64(1)
+        for k in 0..self.num_hashes:
+            let combined = h1.wrapping_add(u64(k).wrapping_mul(stride))
+            let idx = int(combined % nb)
+            self.set_bit(idx)
+        if self.inserted < 1000000000:
+            self.inserted += 1
+
+    fn might_contain_hash(self, h1: u64, h2: u64) -> bool:
+        let nb = u64(self.num_bits)
+        let stride = h2 | u64(1)
+        for k in 0..self.num_hashes:
+            let combined = h1.wrapping_add(u64(k).wrapping_mul(stride))
+            let idx = int(combined % nb)
+            if not self.get_bit(idx):
+                return false
+        return true
+
+    fn add_int(ref self, key: int):
+        let h1 = partition.hash_i64(key)
+        let h2 = partition.mix64(h1 ^ u64(0x9e3779b97f4a7c15))
+        self.add_hash(h1, h2)
+
+    fn might_contain_int(self, key: int) -> bool:
+        let h1 = partition.hash_i64(key)
+        let h2 = partition.mix64(h1 ^ u64(0x9e3779b97f4a7c15))
+        return self.might_contain_hash(h1, h2)
+
+    fn add_str(ref self, s: str):
+        let h1 = partition.fnv1a_str(s)
+        let h2 = partition.mix64(h1 ^ u64(0x517cc1b727220a95))
+        self.add_hash(h1, h2)
+
+    fn might_contain_str(self, s: str) -> bool:
+        let h1 = partition.fnv1a_str(s)
+        let h2 = partition.mix64(h1 ^ u64(0x517cc1b727220a95))
+        return self.might_contain_hash(h1, h2)
+
+    fn popcount(self) -> int:
+        ensures 0 <= result <= self.num_bits
+        var total = 0
+        for i in 0..len(self.bits):
+            invariant 0 <= total <= i * 8
+            total += self.bits[i].count_ones()
+        return total
+
+    fn fill_ratio_permille(self) -> int:
+        ensures 0 <= result <= 1000
+        let ones = self.popcount()
+        return (ones * 1000) / self.num_bits
+
+fn new_bloom(num_bytes: int, num_hashes: int) -> BloomFilter:
+    requires 1 <= num_bytes <= 65536
+    requires 1 <= num_hashes <= 16
+    ensures len(result.bits) == num_bytes
+    ensures result.num_bits == num_bytes * 8
+    ensures result.num_hashes == num_hashes
+    ensures result.inserted == 0
+    return BloomFilter(
+        bits=[u8(0)] * num_bytes,
+        num_bits=num_bytes * 8,
+        num_hashes=num_hashes,
+        inserted=0
+    )
+
+fn bloom_union(a: BloomFilter, b: BloomFilter) -> Result[BloomFilter, CodecError]:
+    if len(a.bits) != len(b.bits) or a.num_hashes != b.num_hashes:
+        return Err(CodecError.InvalidTag)
+    let n = len(a.bits)
+    var out_bits: [u8] = [u8(0)] * n
+    for i in 0..n:
+        invariant len(out_bits) == n
+        out_bits[i] = a.bits[i] | b.bits[i]
+    let ins = a.inserted + b.inserted if a.inserted <= 1000000000 - b.inserted else 1000000000
+    return Ok(
+        BloomFilter(
+            bits=out_bits,
+            num_bits=n * 8,
+            num_hashes=a.num_hashes,
+            inserted=ins
+        )
+    )
+
+fn encode_bloom(bf: BloomFilter) -> [u8]:
+    var out: [u8] = []
+    codec.append_u32_le(ref out, BLOOM_MAGIC)
+    codec.append_u32_le(ref out, u32(len(bf.bits)))
+    out.push(u8(bf.num_hashes))
+    out.push(u8(0))
+    out.push(u8(0))
+    out.push(u8(0))
+    codec.append_u32_le(ref out, u32(bf.inserted))
+    out.extend(bf.bits)
+    let crc = codec.crc32c(out)
+    codec.append_u32_le(ref out, crc)
+    return out
+
+fn decode_bloom(buf: [u8]) -> Result[BloomFilter, CodecError]:
+    if len(buf) < 20:
+        return Err(CodecError.TruncatedInput)
+    let magic = codec.read_u32_checked(buf, 0)
+    if magic != BLOOM_MAGIC:
+        return Err(CodecError.BadMagic)
+    let nbytes_u = codec.read_u32_checked(buf, 4)
+    if nbytes_u < u32(1) or nbytes_u > u32(MAX_BLOOM_BYTES):
+        return Err(CodecError.LengthLimitExceeded)
+    let nbytes = int(nbytes_u)
+    let nhashes = int(buf[8])
+    if nhashes < 1 or nhashes > MAX_BLOOM_HASHES:
+        return Err(CodecError.InvalidTag)
+    let inserted_u = codec.read_u32_checked(buf, 12)
+    if inserted_u > u32(1000000000):
+        return Err(CodecError.LengthLimitExceeded)
+    if len(buf) != 16 + nbytes + 4:
+        return Err(CodecError.TruncatedInput)
+    let stored_crc = codec.read_u32_checked(buf, 16 + nbytes)
+    let calc_crc = codec.crc32c_slice(buf, 0, 16 + nbytes)
+    if stored_crc != calc_crc:
+        return Err(CodecError.CorruptChecksum)
+    let bits = buf[16:16 + nbytes]
+    return Ok(
+        BloomFilter(
+            bits=bits,
+            num_bits=nbytes * 8,
+            num_hashes=nhashes,
+            inserted=int(inserted_u)
+        )
+    )
+
+# ---- Count-Min Sketch (conservative frequency estimation) ----
+
+struct CountMinSketch:
+    width: int
+    depth: int
+    cells: [int]
+    total: int
+
+    invariant 1 <= self.width <= 4096
+    invariant 1 <= self.depth <= 8
+    invariant len(self.cells) == self.depth * self.width
+    invariant 0 <= self.total
+
+    fn add_int(ref self, key: int, weight: int):
+        requires 0 <= weight <= 1000000
+        let h1 = partition.hash_i64(key)
+        let h2 = partition.mix64(h1 ^ u64(0xa0761d6478bd642f))
+        let w = u64(self.width)
+        for d in 0..self.depth:
+            let col = int(h1.wrapping_add(u64(d).wrapping_mul(h2 | u64(1))) % w)
+            let idx = d * self.width + col
+            let cur = self.cells[idx]
+            if cur <= 1000000000 - weight:
+                self.cells[idx] = cur + weight
+        if self.total <= 1000000000 - weight:
+            self.total += weight
+
+    fn estimate_int(self, key: int) -> int:
+        ensures result >= 0
+        let h1 = partition.hash_i64(key)
+        let h2 = partition.mix64(h1 ^ u64(0xa0761d6478bd642f))
+        let w = u64(self.width)
+        var best = 1000000000
+        for d in 0..self.depth:
+            invariant 0 <= best
+            let col = int(h1.wrapping_add(u64(d).wrapping_mul(h2 | u64(1))) % w)
+            let c = self.cells[d * self.width + col]
+            if c >= 0 and c < best:
+                best = c
+        return best
+
+fn new_count_min(width: int, depth: int) -> CountMinSketch:
+    requires 1 <= width <= 4096
+    requires 1 <= depth <= 8
+    ensures result.width == width
+    ensures result.depth == depth
+    return CountMinSketch(
+        width=width,
+        depth=depth,
+        cells=[0] * (depth * width),
+        total=0
+    )
+
+# ---- Compact 64-register LogLog-style Distinct Key Estimator ----
+
+struct DistinctSketch:
+    regs: [u8]
+    observations: int
+
+    invariant len(self.regs) == 64
+    invariant 0 <= self.observations
+
+    fn add_int(ref self, key: int):
+        let h = partition.hash_i64(key)
+        let idx = int(h & u64(63))
+        let rest = h >> 6
+        let lz = rest.leading_zeros()
+        # Leading zeros in remaining 58 bits -> rank in 1..=59
+        let rank_i = max(1, min(59, lz - 5))
+        let rank = u8(rank_i)
+        if rank > self.regs[idx]:
+            self.regs[idx] = rank
+        if self.observations < 1000000000:
+            self.observations += 1
+
+    fn merge(ref self, other: DistinctSketch):
+        for i in 0..64:
+            if other.regs[i] > self.regs[i]:
+                self.regs[i] = other.regs[i]
+        if self.observations <= 1000000000 - other.observations:
+            self.observations += other.observations
+
+    fn nonzero_registers(self) -> int:
+        ensures 0 <= result <= 64
+        var c = 0
+        for i in 0..64:
+            invariant 0 <= c <= i
+            if self.regs[i] > u8(0):
+                c += 1
+        return c
+
+    fn mean_rank_x100(self) -> int:
+        ensures result >= 0
+        var s = 0
+        for i in 0..64:
+            invariant 0 <= s <= i * 255
+            s += int(self.regs[i])
+        return (s * 100) / 64
+
+fn new_distinct_sketch() -> DistinctSketch:
+    ensures result.observations == 0
+    return DistinctSketch(regs=[u8(0)] * 64, observations=0)

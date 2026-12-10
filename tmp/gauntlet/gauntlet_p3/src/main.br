@@ -1,0 +1,246 @@
+# BrineSort CLI entry point, multi-rank distributed benchmark, crash-recovery demo, and test suite.
+from rules.spec import SortOrder, AggKind, default_plan_config, merge_key_bounds, empty_key_bounds
+from model import Record, Value, FilterExpr, FieldRef, CmpKind, default_telemetry_schema, validate_record
+from model import encode_record_batch, decode_record_batch
+import model
+import codec
+import partition
+import sorter
+import agg
+import bloom
+import btree
+import storage
+import wal
+import planner
+import dist
+import executor
+
+fn run_distributed_demo(per_rank: int) -> Result[(), str]:
+    requires 1 <= per_rank <= 200000
+    let rank = world.rank()
+    let size = world.size()
+    let t0 = clock()
+    let local_recs = executor.generate_synthetic_records(u64(0xdeadbeefcafebabe), per_rank, rank)
+
+    # 1. Distributed TeraSort (ASC)
+    let sort_res = dist.distributed_terasort(local_recs, SortOrder.Asc, 8)?
+    if not world.all(sort_res.global_sorted_ok):
+        return Err("distributed terasort failed global sortedness verification!")
+
+    # 2. Distributed Map-Reduce (filter metric >= 200.0, group-by AVG metric)
+    let pred = FilterExpr.CmpLit(FieldRef.ColIndex(0), CmpKind.Ge, Value.VFloat(200.0))
+    let spec = agg.AggSpec(kind=AggKind.Avg, field_idx=0, track_distinct=true)
+    let agg_res = dist.distributed_mapreduce(sort_res.local_sorted, pred, spec)?
+
+    let elapsed = clock() - t0
+    if rank == 0:
+        print(
+            f"[ranks={size}] terasort ok={sort_res.global_sorted_ok} global_count={sort_res.global_count} skew={sort_res.skew_percent}% time={elapsed:.3f}s"
+        )
+        print(
+            f"[ranks={size}] mapreduce filtered={agg_res.total_input_records} groups={agg_res.total_groups} sum={agg_res.global_sum_metric:.2f}"
+        )
+        let show = min(3, len(agg_res.rows))
+        for i in 0..show:
+            let r = agg_res.rows[i]
+            print(f"  top[{i}] group={r.group} count={r.count} avg={r.metric:.2f} distinct={r.distinct}")
+    return Ok(())
+
+fn main() -> Result[(), str]:
+    let cli = args()
+    var per_rank = 500
+    if len(cli) >= 1:
+        match cli[0].to_int():
+            case Some(v):
+                if 1 <= v <= 200000:
+                    per_rank = v
+            case None:
+                pass
+    return run_distributed_demo(per_rank)
+
+# ---- End-to-End Integration & Unit Tests ----
+
+test "codec varint, zigzag, crc32c, and RLE round-trip":
+    let test_vals = [0, 1, -1, 127, -128, 65535, -65536, 1000000000, -1000000000, 9223372036854775807, -9223372036854775807 - 1]
+    var buf: [u8] = []
+    for v in test_vals:
+        codec.append_vari64(ref buf, v)
+    var pos = 0
+    for expected in test_vals:
+        let r = codec.decode_vari64(buf, pos).unwrap()
+        assert r.value == expected
+        pos = r.next_offset
+    assert pos == len(buf)
+
+    var payload: [u8] = []
+    for i in 0..200:
+        payload.push(u8(42))
+    for i in 0..100:
+        payload.push(u8(i % 251))
+    for i in 0..150:
+        payload.push(u8(0xff))
+    let comp = codec.rle_compress(payload).unwrap()
+    assert len(comp) < len(payload)
+    let decomp = codec.rle_decompress(comp, len(payload)).unwrap()
+    assert decomp == payload
+
+    let frame = codec.encode_block_frame(payload, 10, true, true).unwrap()
+    let dec = codec.decode_block_frame(frame, 0).unwrap()
+    assert dec.payload == payload
+    assert dec.header.record_count == 10
+    # Flip a bit -> checksum must catch corruption
+    var bad = frame
+    bad[len(bad) - 1] = bad[len(bad) - 1] ^ u8(1)
+    assert codec.decode_block_frame(bad, 0).is_err()
+
+test "model schema validation, filter simplification, and batch codec":
+    let schema = default_telemetry_schema()
+    let recs = executor.generate_synthetic_records(u64(42), 120, 0)
+    for r in recs:
+        assert validate_record(schema, r).is_ok()
+    let encoded = encode_record_batch(recs).unwrap()
+    let decoded = decode_record_batch(encoded).unwrap()
+    assert len(decoded) == len(recs)
+    for i in 0..len(recs):
+        assert decoded[i].key == recs[i].key
+        assert decoded[i].group == recs[i].group
+
+    let raw_pred = FilterExpr.And(
+        FilterExpr.AlwaysTrue,
+        FilterExpr.Not(FilterExpr.Not(FilterExpr.CmpLit(FieldRef.KeyCol, CmpKind.Ge, Value.VInt(0))))
+    )
+    let simp = model.simplify_filter(raw_pred)
+    for r in recs:
+        assert model.eval_filter(raw_pred, r) == model.eval_filter(simp, r)
+
+test "partitioner splitters, routing, and histogram":
+    let recs = executor.generate_synthetic_records(u64(99), 400, 0)
+    let sorted = sorter.sort_records(recs, SortOrder.Asc)
+    let keys = [r.key for r in sorted]
+    let samples = partition.sample_sorted_keys(keys, 4, 64)
+    let part = partition.select_splitters(samples, 8)
+    var counts = [0] * 8
+    for k in keys:
+        let p = part.route(k)
+        counts[p] += 1
+    let st = partition.compute_partition_stats(counts)
+    assert st.total == len(keys)
+    assert partition.skew_ratio_percent(st) < 300
+
+    var hist = partition.new_histogram(-50000, 50000, 16)
+    for k in keys:
+        hist.add(k)
+    assert hist.total_count() == len(keys)
+
+test "sorter parallel merge sort, k-way merge, dedup, and range query":
+    let recs = executor.generate_synthetic_records(u64(777), 600, 0)
+    let s_asc = sorter.parallel_sort_records(recs, SortOrder.Asc, 4)
+    assert len(s_asc) == len(recs)
+    assert sorter.verify_sorted(s_asc, SortOrder.Asc).is_sorted
+    let s_desc = sorter.parallel_sort_records(recs, SortOrder.Desc, 4)
+    assert sorter.verify_sorted(s_desc, SortOrder.Desc).is_sorted
+    let dedup = sorter.dedup_sorted_by_key(s_asc)
+    assert len(dedup) <= len(s_asc)
+    let sub = sorter.range_query_sorted(s_asc, -10000, 10000)
+    for r in sub:
+        assert -10000 <= r.key <= 10000
+
+test "bloom filter, count-min sketch, distinct sketch, and bloom wire round-trip":
+    var bf = bloom.new_bloom(128, 4)
+    var cm = bloom.new_count_min(64, 4)
+    var ds = bloom.new_distinct_sketch()
+    for i in 0..100:
+        bf.add_int(i * 17)
+        cm.add_int(i * 17, 3)
+        ds.add_int(i * 17)
+    for i in 0..100:
+        assert bf.might_contain_int(i * 17)
+        assert cm.estimate_int(i * 17) >= 3
+    assert ds.nonzero_registers() > 0
+    let enc = bloom.encode_bloom(bf)
+    let dec = bloom.decode_bloom(enc).unwrap()
+    for i in 0..100:
+        assert dec.might_contain_int(i * 17)
+
+test "btree insert, split, point lookup, range scan, and wire serialization":
+    var bt = btree.new_btree_index()
+    for i in 0..250:
+        let k = (i * 73) % 251 - 125
+        bt.insert(btree.BTreeEntry(key=k, shard_id=i % 4, offset=i))
+    assert bt.verify_invariants()
+    assert bt.height >= 2
+    let found = bt.get(0)
+    assert found.is_some()
+    let range_hits = bt.range_scan(-20, 20)
+    assert len(range_hits) > 0
+    for e in range_hits:
+        assert -20 <= e.key <= 20
+    let wire = btree.encode_btree(bt).unwrap()
+    let restored = btree.decode_btree(wire).unwrap()
+    assert restored.verify_invariants()
+    assert restored.total_entries == bt.total_entries
+
+test "wal crash recovery with torn tail and shard recovery":
+    let recs = executor.generate_synthetic_records(u64(31415), 40, 0)
+    var log_buf: [u8] = []
+    for i in 0..len(recs):
+        let r = recs[i]
+        let wire = wal.encode_wal_entry(wal.WalEntry(lsn=i + 1, kind=wal.WalEntryKind.Put(r))).unwrap()
+        log_buf.extend(wire)
+    # Simulate a torn write at the end of the WAL
+    log_buf.extend([u8(0x57), u8(0x41), u8(0x4c), u8(0x31), u8(99), u8(0)])
+    let rep = wal.replay_wal_bytes(log_buf)
+    assert len(rep.entries) == len(recs)
+    assert rep.corrupt_tail_bytes == 6
+    let live = wal.materialize_wal(rep.entries)
+    assert len(live) > 0
+
+    let cfg = default_plan_config(4)
+    let (shard_bytes, _) = storage.build_shard_bytes(recs, 1, 0, true, cfg).unwrap()
+    # Truncate off the footer and last 5 bytes to simulate crash mid-flush
+    let torn = shard_bytes[:len(shard_bytes) - 41]
+    let (salvaged, srep) = storage.recover_shard_bytes(torn).unwrap()
+    assert srep.truncated_tail
+    assert srep.valid_blocks >= 0
+    assert len(salvaged) <= len(recs)
+
+test "on-disk indexed shard store, manifest, compaction, and query planner":
+    let dir = f"{os.temp_dir()}/brinesort_p3_test_{os.pid()}"
+    let cfg = default_plan_config(4)
+    var store = executor.open_indexed_store(dir, cfg).unwrap()
+    let batch1 = executor.generate_synthetic_records(u64(11), 80, 0)
+    let batch2 = executor.generate_synthetic_records(u64(22), 80, 1)
+    let m1 = store.ingest_batch(batch1, 0).unwrap()
+    let m2 = store.ingest_batch(batch2, 0).unwrap()
+    assert m1.total_records == 80
+    assert m2.total_records == 80
+    let target = batch1[5].key
+    let (hit, _) = store.point_lookup(target).unwrap()
+    assert hit.is_some()
+    let (range_rows, _) = store.range_lookup(-5000, 5000).unwrap()
+    for r in range_rows:
+        assert -5000 <= r.key <= 5000
+
+    # Compaction test
+    let compacted = storage.compact_partition_shards(dir, [m1.path, m2.path], 99, 0, SortOrder.Asc, cfg).unwrap()
+    assert compacted.total_records == 160
+
+    # Query DSL parse + optimize + execute
+    let schema = default_telemetry_schema()
+    let cat = executor.TableCatalog(tables={"events": batch1 + batch2}, schema=schema)
+    let q = "SCAN events | SORT asc | FILTER metric >= 100.0 and ok == true | AGG avg metric | LIMIT 5"
+    let (out, plan_str, cost) = executor.run_query_text(q, cat).unwrap()
+    assert "GroupAgg" in plan_str
+    assert cost.estimated_rows >= 0
+    match out:
+        case executor.ExecOutput.Aggregates(rows):
+            assert len(rows) <= 5
+        case _:
+            assert false
+
+test "distributed terasort and mapreduce single-rank smoke":
+    assert run_distributed_demo(120).is_ok()
+
+# incremental touch
+
+# touch 2

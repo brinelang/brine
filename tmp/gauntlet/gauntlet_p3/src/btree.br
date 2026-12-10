@@ -1,0 +1,325 @@
+# Array-arena B-tree index (fixed fanout, split-on-insert, point lookup, range scan, wire serialization).
+# Pure compute module (`effects btree: none`).
+from rules.spec import CodecError
+import codec
+
+const BTREE_MAX_KEYS = 15
+const BTREE_MID = 7
+const BTREE_MAGIC: u32 = 0x42545231
+
+struct BTreeEntry:
+    key: int
+    shard_id: int
+    offset: int
+
+    invariant 0 <= self.shard_id
+    invariant 0 <= self.offset
+
+struct BTreeNode:
+    is_leaf: bool
+    keys: [BTreeEntry]
+    children: [int]
+
+struct BTreeIndex:
+    nodes: [BTreeNode]
+    root: int
+    total_entries: int
+    height: int
+
+    invariant len(self.nodes) >= 1
+    invariant 0 <= self.root < len(self.nodes)
+    invariant 0 <= self.total_entries
+    invariant 1 <= self.height
+
+    fn search_node_pos(self, node_id: int, key: int) -> int:
+        requires 0 <= node_id < len(self.nodes)
+        let ks = self.nodes[node_id].keys
+        var lo = 0
+        var hi = len(ks)
+        while lo < hi:
+            invariant 0 <= lo <= hi <= len(ks)
+            let mid = lo + (hi - lo) / 2
+            if ks[mid].key < key:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
+    fn get(self, key: int) -> Option[BTreeEntry]:
+        var cur = self.root
+        var depth = 0
+        while depth <= self.height and 0 <= cur < len(self.nodes):
+            let pos = self.search_node_pos(cur, key)
+            let nkeys = len(self.nodes[cur].keys)
+            if pos < nkeys and self.nodes[cur].keys[pos].key == key:
+                return Some(self.nodes[cur].keys[pos])
+            if self.nodes[cur].is_leaf:
+                return None
+            if pos < len(self.nodes[cur].children):
+                cur = self.nodes[cur].children[pos]
+            else:
+                return None
+            depth += 1
+        return None
+
+    fn split_child(ref self, parent_id: int, child_idx: int):
+        requires 0 <= parent_id < len(self.nodes)
+        if child_idx < 0 or child_idx >= len(self.nodes[parent_id].children):
+            return
+        let child_id = self.nodes[parent_id].children[child_idx]
+        if child_id < 0 or child_id >= len(self.nodes):
+            return
+        let child = self.nodes[child_id]
+        if len(child.keys) < BTREE_MAX_KEYS:
+            return
+        let median = child.keys[BTREE_MID]
+        let left_keys = child.keys[:BTREE_MID]
+        let right_keys = child.keys[BTREE_MID + 1:]
+        var left_children: [int] = []
+        var right_children: [int] = []
+        if not child.is_leaf and len(child.children) >= BTREE_MID + 1:
+            left_children = child.children[:BTREE_MID + 1]
+            right_children = child.children[BTREE_MID + 1:]
+        self.nodes[child_id] = BTreeNode(
+            is_leaf=child.is_leaf,
+            keys=left_keys,
+            children=left_children
+        )
+        let right_id = len(self.nodes)
+        self.nodes.push(
+            BTreeNode(
+                is_leaf=child.is_leaf,
+                keys=right_keys,
+                children=right_children
+            )
+        )
+        var p = self.nodes[parent_id]
+        if child_idx <= len(p.keys):
+            p.keys.insert(child_idx, median)
+        else:
+            p.keys.push(median)
+        if child_idx + 1 <= len(p.children):
+            p.children.insert(child_idx + 1, right_id)
+        else:
+            p.children.push(right_id)
+        self.nodes[parent_id] = p
+
+    fn insert(ref self, entry: BTreeEntry):
+        # Split full root first to keep top-down insertion non-recursive
+        if len(self.nodes[self.root].keys) >= BTREE_MAX_KEYS:
+            let old_root = self.root
+            let new_root_id = len(self.nodes)
+            self.nodes.push(BTreeNode(is_leaf=false, keys=[], children=[old_root]))
+            self.root = new_root_id
+            self.height += 1
+            self.split_child(new_root_id, 0)
+
+        var cur = self.root
+        var steps = 0
+        while steps <= self.height + 2 and 0 <= cur < len(self.nodes):
+            invariant len(self.nodes) >= 1
+            invariant 0 <= self.root < len(self.nodes)
+            invariant 0 <= self.total_entries
+            invariant 1 <= self.height
+            let pos = self.search_node_pos(cur, entry.key)
+            if pos < len(self.nodes[cur].keys) and self.nodes[cur].keys[pos].key == entry.key:
+                # Overwrite existing key in place
+                var node = self.nodes[cur]
+                node.keys[pos] = entry
+                self.nodes[cur] = node
+                return
+            if self.nodes[cur].is_leaf:
+                var node = self.nodes[cur]
+                if pos <= len(node.keys):
+                    node.keys.insert(pos, entry)
+                else:
+                    node.keys.push(entry)
+                self.nodes[cur] = node
+                if self.total_entries < 1000000000:
+                    self.total_entries += 1
+                return
+            if pos >= len(self.nodes[cur].children):
+                return
+            var next_idx = pos
+            let child_id = self.nodes[cur].children[next_idx]
+            if 0 <= child_id < len(self.nodes) and len(self.nodes[child_id].keys) >= BTREE_MAX_KEYS:
+                self.split_child(cur, next_idx)
+                if next_idx < len(self.nodes[cur].keys):
+                    let sep = self.nodes[cur].keys[next_idx].key
+                    if entry.key == sep:
+                        var node = self.nodes[cur]
+                        node.keys[next_idx] = entry
+                        self.nodes[cur] = node
+                        return
+                    if entry.key > sep:
+                        next_idx += 1
+            if next_idx < len(self.nodes[cur].children):
+                cur = self.nodes[cur].children[next_idx]
+            else:
+                return
+            steps += 1
+
+    fn range_scan_rec(
+        self,
+        node_id: int,
+        lo_key: int,
+        hi_key: int,
+        depth: int,
+        ref out: [BTreeEntry]
+    ):
+        if depth > 64 or node_id < 0 or node_id >= len(self.nodes):
+            return
+        let node = self.nodes[node_id]
+        let nk = len(node.keys)
+        for i in 0..nk:
+            if not node.is_leaf and i < len(node.children):
+                if lo_key < node.keys[i].key:
+                    self.range_scan_rec(node.children[i], lo_key, hi_key, depth + 1, ref out)
+            let e = node.keys[i]
+            if e.key >= lo_key and e.key <= hi_key:
+                out.push(e)
+            if e.key > hi_key:
+                return
+        if not node.is_leaf and nk < len(node.children):
+            self.range_scan_rec(node.children[nk], lo_key, hi_key, depth + 1, ref out)
+
+    fn range_scan(self, lo_key: int, hi_key: int) -> [BTreeEntry]:
+        if lo_key > hi_key:
+            return []
+        var out: [BTreeEntry] = []
+        self.range_scan_rec(self.root, lo_key, hi_key, 0, ref out)
+        return out
+
+    fn collect_all(self) -> [BTreeEntry]:
+        var out: [BTreeEntry] = []
+        self.collect_rec(self.root, 0, ref out)
+        return out
+
+    fn collect_rec(self, node_id: int, depth: int, ref out: [BTreeEntry]):
+        if depth > 64 or node_id < 0 or node_id >= len(self.nodes):
+            return
+        let node = self.nodes[node_id]
+        let nk = len(node.keys)
+        for i in 0..nk:
+            if not node.is_leaf and i < len(node.children):
+                self.collect_rec(node.children[i], depth + 1, ref out)
+            out.push(node.keys[i])
+        if not node.is_leaf and nk < len(node.children):
+            self.collect_rec(node.children[nk], depth + 1, ref out)
+
+    fn verify_invariants(self) -> bool:
+        let all_entries = self.collect_all()
+        if len(all_entries) != self.total_entries:
+            return false
+        for i in 1..len(all_entries):
+            if all_entries[i].key <= all_entries[i - 1].key:
+                return false
+        return true
+
+fn new_btree_index() -> BTreeIndex:
+    ensures result.total_entries == 0
+    ensures result.height == 1
+    return BTreeIndex(
+        nodes=[BTreeNode(is_leaf=true, keys=[], children=[])],
+        root=0,
+        total_entries=0,
+        height=1
+    )
+
+# ---- Binary Page Serialization for B-Tree Index ----
+
+fn encode_btree(idx: BTreeIndex) -> Result[[u8], CodecError]:
+    var out: [u8] = []
+    codec.append_u32_le(ref out, BTREE_MAGIC)
+    codec.append_varu64(ref out, u64(len(idx.nodes)))
+    codec.append_varu64(ref out, u64(idx.root))
+    codec.append_varu64(ref out, u64(idx.total_entries))
+    codec.append_varu64(ref out, u64(idx.height))
+    for node in idx.nodes:
+        out.push(u8(1) if node.is_leaf else u8(0))
+        codec.append_varu64(ref out, u64(len(node.keys)))
+        for e in node.keys:
+            codec.append_vari64(ref out, e.key)
+            codec.append_varu64(ref out, u64(e.shard_id))
+            codec.append_varu64(ref out, u64(e.offset))
+        codec.append_varu64(ref out, u64(len(node.children)))
+        for c in node.children:
+            if c < 0:
+                return Err(CodecError.InvalidTag)
+            codec.append_varu64(ref out, u64(c))
+    let crc = codec.crc32c(out)
+    codec.append_u32_le(ref out, crc)
+    return Ok(out)
+
+fn decode_btree(buf: [u8]) -> Result[BTreeIndex, CodecError]:
+    if len(buf) < 8:
+        return Err(CodecError.TruncatedInput)
+    let magic = codec.read_u32_checked(buf, 0)
+    if magic != BTREE_MAGIC:
+        return Err(CodecError.BadMagic)
+    let body_end = len(buf) - 4
+    let stored_crc = codec.read_u32_checked(buf, body_end)
+    let calc_crc = codec.crc32c_slice(buf, 0, body_end)
+    if stored_crc != calc_crc:
+        return Err(CodecError.CorruptChecksum)
+
+    let body = buf[:body_end]
+    let nr = codec.decode_varu64(body, 4)?
+    if nr.value < u64(1) or nr.value > u64(100000):
+        return Err(CodecError.LengthLimitExceeded)
+    let num_nodes = int(nr.value)
+    let rr = codec.decode_varu64(body, nr.next_offset)?
+    if rr.value >= nr.value:
+        return Err(CodecError.InvalidTag)
+    let root = int(rr.value)
+    let tr = codec.decode_varu64(body, rr.next_offset)?
+    if tr.value > u64(1000000000):
+        return Err(CodecError.LengthLimitExceeded)
+    let total = int(tr.value)
+    let hr = codec.decode_varu64(body, tr.next_offset)?
+    if hr.value < u64(1) or hr.value > u64(64):
+        return Err(CodecError.InvalidTag)
+    let height = int(hr.value)
+
+    var pos = hr.next_offset
+    var nodes: [BTreeNode] = []
+    for _ in 0..num_nodes:
+        if pos >= len(body):
+            return Err(CodecError.TruncatedInput)
+        let leaf_b = body[pos]
+        if leaf_b > u8(1):
+            return Err(CodecError.InvalidTag)
+        pos += 1
+        let kr = codec.decode_varu64(body, pos)?
+        if kr.value > u64(BTREE_MAX_KEYS + 1):
+            return Err(CodecError.LengthLimitExceeded)
+        let nk = int(kr.value)
+        pos = kr.next_offset
+        var keys: [BTreeEntry] = []
+        for _ in 0..nk:
+            let ek = codec.decode_vari64(body, pos)?
+            let es = codec.decode_varu64(body, ek.next_offset)?
+            let eo = codec.decode_varu64(body, es.next_offset)?
+            if es.value > u64(1000000000) or eo.value > u64(1000000000000):
+                return Err(CodecError.LengthLimitExceeded)
+            keys.push(BTreeEntry(key=ek.value, shard_id=int(es.value), offset=int(eo.value)))
+            pos = eo.next_offset
+        let cr = codec.decode_varu64(body, pos)?
+        if cr.value > u64(BTREE_MAX_KEYS + 2):
+            return Err(CodecError.LengthLimitExceeded)
+        let nc = int(cr.value)
+        pos = cr.next_offset
+        var children: [int] = []
+        for _ in 0..nc:
+            let cid = codec.decode_varu64(body, pos)?
+            if cid.value >= u64(num_nodes):
+                return Err(CodecError.InvalidTag)
+            children.push(int(cid.value))
+            pos = cid.next_offset
+        nodes.push(BTreeNode(is_leaf=leaf_b == u8(1), keys=keys, children=children))
+
+    if pos != len(body):
+        return Err(CodecError.TrailingGarbage)
+    if len(nodes) != num_nodes:
+        return Err(CodecError.InvalidTag)
+    return Ok(BTreeIndex(nodes=nodes, root=root, total_entries=total, height=height))

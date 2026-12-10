@@ -1,0 +1,225 @@
+# Local and distributed query execution engine connecting planner, storage, index, bloom, WAL, and dist.
+from rules.spec import SortOrder, AggKind, PlanConfig, default_plan_config
+from model import Record, Value, Schema, FilterExpr, eval_filter, default_telemetry_schema
+from planner import PlanNode, CostEstimate, parse_query, optimize_plan, estimate_cost, format_plan
+import codec
+import partition
+import sorter
+import agg
+import bloom
+import btree
+import storage
+import wal
+import dist
+
+enum ExecOutput:
+    Records(rows: [Record])
+    Aggregates(rows: [agg.AggRow])
+
+struct ExecStats:
+    input_rows: int
+    output_rows: int
+    bloom_pruned_shards: int
+    elapsed_sec: float
+
+    invariant 0 <= self.input_rows
+    invariant 0 <= self.output_rows
+    invariant 0 <= self.bloom_pruned_shards
+
+struct TableCatalog:
+    tables: {str: [Record]}
+    schema: Schema
+
+    fn get_table(self, name: str) -> Result[[Record], str]:
+        match self.tables.get(name):
+            case Some(rs):
+                return Ok(rs)
+            case None:
+                return Err(f"unknown table `{name}` in catalog")
+
+fn execute_local_plan(node: PlanNode, cat: TableCatalog) -> Result[ExecOutput, str]:
+    match node:
+        case PlanNode.Scan(source):
+            let rows = cat.get_table(source)?
+            return Ok(ExecOutput.Records(rows))
+        case PlanNode.Filter(inp, pred):
+            match execute_local_plan(inp, cat)?:
+                case ExecOutput.Records(rows):
+                    var out: [Record] = []
+                    for r in rows:
+                        if eval_filter(pred, r):
+                            out.push(r)
+                    return Ok(ExecOutput.Records(out))
+                case ExecOutput.Aggregates(_):
+                    return Err("FILTER cannot run after GROUP AGG")
+        case PlanNode.Sort(inp, order):
+            match execute_local_plan(inp, cat)?:
+                case ExecOutput.Records(rows):
+                    return Ok(ExecOutput.Records(sorter.parallel_sort_records(rows, order, 4)))
+                case ExecOutput.Aggregates(aggs):
+                    return Ok(ExecOutput.Aggregates(agg.sort_agg_rows_by_metric_desc(aggs)))
+        case PlanNode.Dedup(inp):
+            match execute_local_plan(inp, cat)?:
+                case ExecOutput.Records(rows):
+                    let sorted = sorter.parallel_sort_records(rows, SortOrder.Asc, 4)
+                    return Ok(ExecOutput.Records(sorter.dedup_sorted_by_key(sorted)))
+                case ExecOutput.Aggregates(_):
+                    return Err("DEDUP cannot run after GROUP AGG")
+        case PlanNode.Limit(inp, n):
+            match execute_local_plan(inp, cat)?:
+                case ExecOutput.Records(rows):
+                    let take = min(max(0, n), len(rows))
+                    return Ok(ExecOutput.Records(rows[:take]))
+                case ExecOutput.Aggregates(aggs):
+                    let take = min(max(0, n), len(aggs))
+                    return Ok(ExecOutput.Aggregates(aggs[:take]))
+        case PlanNode.GroupAgg(inp, kind, field_idx, track_distinct):
+            match execute_local_plan(inp, cat)?:
+                case ExecOutput.Records(rows):
+                    if field_idx < -1 or field_idx >= 64:
+                        return Err("invalid field index in GroupAgg")
+                    let spec = agg.AggSpec(
+                        kind=kind,
+                        field_idx=field_idx,
+                        track_distinct=track_distinct
+                    )
+                    let tbl = agg.aggregate_local(rows, spec)
+                    let finalized = agg.finalize_table(tbl, kind)
+                    return Ok(ExecOutput.Aggregates(finalized))
+                case ExecOutput.Aggregates(_):
+                    return Err("nested GROUP AGG is not supported")
+
+# Indexed Shard Store: manages on-disk shards + B-tree index + per-shard Bloom filters + WAL.
+struct IndexedShardStore:
+    dir: str
+    cfg: PlanConfig
+    manifest: storage.Manifest
+    index: btree.BTreeIndex
+    filters: {int: bloom.BloomFilter}
+    wal_writer: wal.WalWriter
+    next_shard_id: int
+
+    invariant 0 <= self.next_shard_id
+
+    fn ingest_batch(ref self, recs: [Record], partition_id: int) -> Result[storage.ShardMeta, str]:
+        requires 0 <= partition_id < 1024
+        for r in recs:
+            self.wal_writer.append_put(r)?
+        let sorted = sorter.parallel_sort_records(recs, self.cfg.sort_order, 4)
+        let sid = self.next_shard_id
+        let meta = storage.write_shard_atomic(self.dir, sid, partition_id, sorted, true, self.cfg)?
+        var bf = bloom.new_bloom(256, 4)
+        for i in 0..len(sorted):
+            let r = sorted[i]
+            bf.add_int(r.key)
+            self.index.insert(btree.BTreeEntry(key=r.key, shard_id=sid, offset=i))
+        self.filters[sid] = bf
+        var shards = self.manifest.shards
+        shards.push(meta)
+        let gen = self.manifest.generation + 1
+        self.manifest = storage.Manifest(generation=gen, shards=shards)
+        storage.write_manifest_atomic(self.dir, self.manifest)?
+        self.wal_writer.append_checkpoint(gen)?
+        if self.next_shard_id < 1000000000:
+            self.next_shard_id += 1
+        return Ok(meta)
+
+    fn point_lookup(self, key: int) -> Result[(Option[Record], int), str]:
+        var pruned = 0
+        match self.index.get(key):
+            case Some(entry):
+                match self.filters.get(entry.shard_id):
+                    case Some(bf):
+                        if not bf.might_contain_int(key):
+                            return Ok((None, pruned + 1))
+                    case None:
+                        pass
+                for sh in self.manifest.shards:
+                    if sh.shard_id == entry.shard_id:
+                        let (recs, _) = storage.read_shard_strict(sh.path)?
+                        let pos = sorter.lower_bound_key(recs, key)
+                        if pos < len(recs) and recs[pos].key == key:
+                            return Ok((Some(recs[pos]), pruned))
+                        return Ok((None, pruned))
+                    else:
+                        pruned += 1
+                return Ok((None, pruned))
+            case None:
+                return Ok((None, len(self.manifest.shards)))
+
+    fn range_lookup(self, lo_key: int, hi_key: int) -> Result[([Record], int), str]:
+        if lo_key > hi_key:
+            return Ok(([], len(self.manifest.shards)))
+        var pruned = 0
+        var runs: [[Record]] = []
+        for sh in self.manifest.shards:
+            if sh.total_records == 0 or sh.max_key < lo_key or sh.min_key > hi_key:
+                pruned += 1
+                continue
+            let (recs, _) = storage.read_shard_strict(sh.path)?
+            let hit = sorter.range_query_sorted(recs, lo_key, hi_key)
+            if len(hit) > 0:
+                runs.push(hit)
+        let merged = sorter.kway_merge(runs, SortOrder.Asc)
+        return Ok((merged, pruned))
+
+fn open_indexed_store(dir: str, cfg: PlanConfig) -> Result[IndexedShardStore, str]:
+    os.make_dir(dir)?
+    let ww = wal.open_wal_writer(dir, 0)?
+    let manifest_path = f"{dir}/MANIFEST"
+    var manifest = storage.Manifest(generation=0, shards=[])
+    if file_exists(manifest_path):
+        manifest = storage.load_manifest(dir)?
+    var idx = btree.new_btree_index()
+    var filters: {int: bloom.BloomFilter} = {}
+    var max_sid = -1
+    for sh in manifest.shards:
+        invariant max_sid >= -1
+        if sh.shard_id > max_sid:
+            max_sid = sh.shard_id
+        let (recs, _) = storage.read_shard_strict(sh.path)?
+        var bf = bloom.new_bloom(256, 4)
+        for i in 0..len(recs):
+            let r = recs[i]
+            bf.add_int(r.key)
+            idx.insert(btree.BTreeEntry(key=r.key, shard_id=sh.shard_id, offset=i))
+        filters[sh.shard_id] = bf
+    return Ok(
+        IndexedShardStore(
+            dir=dir,
+            cfg=cfg,
+            manifest=manifest,
+            index=idx,
+            filters=filters,
+            wal_writer=ww,
+            next_shard_id=max_sid + 1
+        )
+    )
+
+# Deterministic synthetic telemetry generator for local & multi-rank benchmarks.
+fn generate_synthetic_records(seed_init: u64, count: int, rank_offset: int) -> [Record]:
+    requires 0 <= count <= 1000000
+    let regions = ["us-east", "us-west", "eu-central", "ap-south", "sa-east", "ca-central"]
+    var seed = seed_init ^ u64(rank_offset + 1).wrapping_mul(u64(0x9e3779b97f4a7c15))
+    var out: [Record] = []
+    for i in 0..count:
+        seed = seed.wrapping_mul(u64(6364136223846793005)).wrapping_add(u64(1442695040888963407))
+        let h1 = partition.mix64(seed)
+        let key = int(h1 % u64(100000)) - 50000
+        let reg_idx = int((h1 >> 20) % u64(len(regions)))
+        let region = regions[reg_idx]
+        let metric = float(int((h1 >> 32) % u64(10000))) / 10.0
+        let cnt = int((h1 >> 48) % u64(500)) + 1
+        let ok = ((h1 >> 60) & u64(1)) == u64(0)
+        let group = f"{region}-g{int((h1 >> 12) % u64(8))}"
+        let fields = [Value.VFloat(metric), Value.VInt(cnt), Value.VStr(region), Value.VBool(ok)]
+        out.push(Record(key=key, seq=rank_offset * 1000000 + i, group=group, fields=fields))
+    return out
+
+fn run_query_text(query_text: str, cat: TableCatalog) -> Result[(ExecOutput, str, CostEstimate), str]:
+    let parsed = parse_query(query_text, cat.schema)?
+    let optimized = optimize_plan(parsed)
+    let cost = estimate_cost(optimized, 10000)
+    let plan_str = format_plan(optimized, 0)
+    let out = execute_local_plan(optimized, cat)?
+    return Ok((out, plan_str, cost))
