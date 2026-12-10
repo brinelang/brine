@@ -8,6 +8,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <math.h>
+#ifdef BRINE_LIB
+#include <setjmp.h>
+#endif
 
 /* a*b+c rounds twice, as written, on every target: no fused multiply-adds
  * (the driver also passes -ffp-contract=off; this covers a C compiler run by
@@ -1085,5 +1088,28 @@ brine_arr *brine_world_gather(const char *ed, const void *v, const char *loc);
 int64_t brine_world_reduce_i64(int64_t v, int op, const char *loc);
 double brine_world_reduce_f64(double v, int op, const char *loc);
 brine_arr *brine_world_reduce_arr(const char *ed, brine_arr *xs, int op, const char *loc);
+
+/* ------------------------------------------------------------ shared library export ABI */
+#ifdef BRINE_LIB
+#ifdef _WIN32
+#define BRINE_EXPORT __declspec(dllexport)
+#define BR_TLS __declspec(thread)
+#else
+#define BRINE_EXPORT __attribute__((visibility("default")))
+#define BR_TLS _Thread_local
+#endif
+extern BR_TLS jmp_buf brine_lib_jmp;
+extern BR_TLS int brine_lib_armed;
+void brine_lib_init(void);
+void brine_lib_clear_err(void);
+void brine_lib_set_err(const char *fmt, ...);
+void brine_lib_set_err_n(const char *s, int64_t len);
+brine_str *brine_lib_str_in(const char *p, int64_t n, const char *name);
+int32_t brine_lib_arr_view(brine_arr *view, const void *p, int64_t n, int64_t esz, const char *name);
+int32_t brine_lib_str_out(brine_str *s, char **out_ptr, int64_t *out_len);
+int32_t brine_lib_arr_out(brine_arr *a, int64_t esz, void **out_ptr, int64_t *out_len);
+BRINE_EXPORT const char *brine_lib_last_error(void);
+BRINE_EXPORT void brine_lib_free(void *p);
+#endif
 
 #endif

@@ -779,7 +779,10 @@ struct Parser:
     fn item(ref self, ref m: Module) -> Result[(), ()]:
         match self.peek():
             case Tok.Keyword(Kw.Fn):
-                m.fns.push(self.fn_decl(None)?)
+                m.fns.push(self.fn_decl(None, false)?)
+            case Tok.Ident(s) if s == "export" and self.peek_at(1) == Tok.Keyword(Kw.Fn):
+                self.bump()
+                m.fns.push(self.fn_decl(None, true)?)
             case Tok.Keyword(Kw.Struct):
                 self.struct_decl(ref m)?
             case Tok.Keyword(Kw.Enum):
@@ -840,7 +843,7 @@ struct Parser:
                         "a function is written `fn name(x: int) -> int:` with its body indented below"
                     ).fix(sp, "fn", f"replace `{s}` with `fn`")
                 )
-                m.fns.push(self.fn_decl(None)?)
+                m.fns.push(self.fn_decl(None, false)?)
             case Tok.Ident(s) if s == "class":
                 let sp = self.span()
                 self.diags.push(
@@ -1070,7 +1073,7 @@ struct Parser:
     ) -> Result[(), ()]:
         match self.peek():
             case Tok.Keyword(Kw.Fn):
-                m.fns.push(self.fn_decl(Some(owner))?)
+                m.fns.push(self.fn_decl(Some(owner), false)?)
             # `invariant: int` is a field
             case Tok.Keyword(Kw.Invariant) if self.peek_at(1) != Tok.Colon:
                 self.bump()
@@ -1133,7 +1136,7 @@ struct Parser:
     ) -> Result[(), ()]:
         match self.peek():
             case Tok.Keyword(Kw.Fn):
-                m.fns.push(self.fn_decl(Some(owner))?)
+                m.fns.push(self.fn_decl(Some(owner), false)?)
             case Tok.Keyword(Kw.Pass):
                 self.bump()
                 self.end_stmt()?
@@ -1307,7 +1310,7 @@ struct Parser:
             return Ok(Some(self.type_expr()?))
         return Ok(None)
 
-    fn fn_decl(ref self, method_of: Option[str]) -> Result[FnDecl, ()]:
+    fn fn_decl(ref self, method_of: Option[str], is_export: bool) -> Result[FnDecl, ()]:
         let start = self.bump()
         let (name, name_span) = self.expect_ident("function name")?
         var tparams: [(str, Span)] = []
@@ -1319,14 +1322,23 @@ struct Parser:
         let ret = self.ret_type()?
         let sig_span = start.to(self.prev_span())
         self.expect(Tok.Colon, "`:`")?
-        let (body, contracts) = self.block([ContractKind.Requires, ContractKind.Ensures])?
+        let (body, contracts) = self.block(
+            [ContractKind.Requires, ContractKind.Ensures, ContractKind.Decreases]
+        )?
         var pre: [Expr] = []
         var post: [Expr] = []
+        var dec: [Expr] = []
         for k, e in contracts:
             if k == ContractKind.Requires:
                 pre.push(e)
-            else:
+            elif k == ContractKind.Ensures:
                 post.push(e)
+            else:
+                match e.kind:
+                    case ExprKind.Tuple(es):
+                        dec.extend(es)
+                    case _:
+                        dec.push(e)
         return Ok(
             FnDecl(
                 name=name,
@@ -1335,9 +1347,11 @@ struct Parser:
                 ret=ret,
                 requires=pre,
                 ensures=post,
+                decreases=dec,
                 body=body,
                 span=sig_span,
                 is_extern=false,
+                is_export=is_export,
                 method_of=method_of,
                 tparams=tparams,
                 test_name=None,
@@ -1368,9 +1382,11 @@ struct Parser:
                 ret=ret,
                 requires=[],
                 ensures=[],
+                decreases=[],
                 body=empty_block(),
                 span=span,
                 is_extern=true,
+                is_export=false,
                 method_of=None,
                 tparams=[],
                 test_name=None,
@@ -1403,9 +1419,11 @@ struct Parser:
                 ret=None,
                 requires=[],
                 ensures=[],
+                decreases=[],
                 body=body,
                 span=span,
                 is_extern=false,
+                is_export=false,
                 method_of=None,
                 tparams=[],
                 test_name=Some(name),
@@ -1507,9 +1525,11 @@ struct Parser:
                 ret=None,
                 requires=[e for _, e in contracts],
                 ensures=[],
+                decreases=[],
                 body=body,
                 span=span,
                 is_extern=false,
+                is_export=false,
                 method_of=None,
                 tparams=[],
                 test_name=Some(name),
@@ -1793,11 +1813,11 @@ struct Parser:
                     if leading and k in allow:
                         contracts.push((k, e))
                     else:
-                        let where = (
-                            "at the start of a `while` or `for` loop body, or in a `struct`"
-                            if k == ContractKind.Invariant
-                            else "at the start of a function body"
-                        )
+                        var where = "at the start of a function body"
+                        if k == ContractKind.Invariant:
+                            where = "at the start of a `while` or `for` loop body, or in a `struct`"
+                        elif k == ContractKind.Decreases:
+                            where = "at the start of a function or `while` loop body"
                         let d = diag.error(
                             "E0112",
                             f"`{k.keyword()}` is only allowed {where}"
@@ -1824,7 +1844,18 @@ struct Parser:
                     self.expect(Tok.Assign, "`=`")?
                     let scrut = self.expr()?
                     self.expect(Tok.Colon, "`:`")?
-                    let (body, invs) = self.block([ContractKind.Invariant])?
+                    let (body, cs) = self.block([ContractKind.Invariant, ContractKind.Decreases])?
+                    var invs: [Expr] = []
+                    var decs: [Expr] = []
+                    for k, e in cs:
+                        if k == ContractKind.Invariant:
+                            invs.push(e)
+                        else:
+                            match e.kind:
+                                case ExprKind.Tuple(es):
+                                    decs.extend(es)
+                                case _:
+                                    decs.push(e)
                     let brk = Block(stmts=[stmt(StmtKind.Break, start)], span=start)
                     let m = stmt(
                         StmtKind.Match(
@@ -1845,7 +1876,8 @@ struct Parser:
                         stmt(
                             StmtKind.While(
                                 mk(ExprKind.Bool(true), start),
-                                [e for _, e in invs],
+                                invs,
+                                decs,
                                 Block(stmts=[m], span=body.span)
                             ),
                             start
@@ -1853,8 +1885,19 @@ struct Parser:
                     )
                 let cond = self.expr()?
                 self.expect(Tok.Colon, "`:`")?
-                let (body, invs) = self.block([ContractKind.Invariant])?
-                return Ok(stmt(StmtKind.While(cond, [e for _, e in invs], body), start))
+                let (body, cs) = self.block([ContractKind.Invariant, ContractKind.Decreases])?
+                var invs: [Expr] = []
+                var decs: [Expr] = []
+                for k, e in cs:
+                    if k == ContractKind.Invariant:
+                        invs.push(e)
+                    else:
+                        match e.kind:
+                            case ExprKind.Tuple(es):
+                                decs.extend(es)
+                            case _:
+                                decs.push(e)
+                return Ok(stmt(StmtKind.While(cond, invs, decs, body), start))
             case Tok.Keyword(Kw.For):
                 return self.for_stmt(false)
             case Tok.Keyword(Kw.Match):
@@ -2485,6 +2528,10 @@ struct Parser:
             case Tok.Keyword(Kw.Invariant):
                 self.bump()
                 return Ok(StmtKind.Contract(ContractKind.Invariant, self.expr()?))
+            case Tok.Ident(s) if s == "decreases" and self.is_decreases_stmt():
+                self.bump()
+                let first = self.expr()?
+                return Ok(StmtKind.Contract(ContractKind.Decreases, self.comma_tuple(first)?))
             case Tok.Keyword(Kw.Assert):
                 self.bump()
                 let cond = self.expr()?
@@ -2600,12 +2647,48 @@ struct Parser:
             l = mk(ExprKind.Binary(BinOp.And, l, r), span)
         return Ok(l)
 
+    fn is_decreases_stmt(self) -> bool:
+        match self.peek_at(1):
+            case Tok.Assign | Tok.PlusEq | Tok.MinusEq | Tok.StarEq | Tok.SlashEq:
+                return false
+            case Tok.PercentEq | Tok.AmpEq | Tok.PipeEq | Tok.CaretEq | Tok.ShlEq | Tok.ShrEq:
+                return false
+            case Tok.Colon | Tok.Dot | Tok.LBracket | Tok.Comma | Tok.Newline | Tok.Dedent | Tok.Eof:
+                return false
+            case _:
+                return true
+
+    fn is_quant(self) -> bool:
+        match self.peek():
+            case Tok.Ident(s) if s == "forall" or s == "exists":
+                match self.peek_at(1):
+                    case Tok.Ident(_):
+                        return self.peek_at(2) == Tok.Keyword(Kw.In)
+                    case _:
+                        return false
+            case _:
+                return false
+
+    fn quant_expr(ref self) -> Result[Expr, ()]:
+        let start = self.span()
+        let is_forall = self.peek() == Tok.Ident("forall")
+        self.bump()
+        let (name, name_span) = self.expect_ident("quantifier variable")?
+        self.expect(Tok.Keyword(Kw.In), "`in`")?
+        let iter = self.range_expr()?
+        self.expect(Tok.Colon, "`:`")?
+        let body = self.expr()?
+        let span = start.to(body.span)
+        return Ok(mk(ExprKind.Quant(is_forall, name, name_span, iter, body), span))
+
     fn not_expr(ref self) -> Result[Expr, ()]:
         if self.at_kw(Kw.Not):
             let s = self.bump()
             let e = self.not_expr()?
             let span = s.to(e.span)
             return Ok(mk(ExprKind.Unary(UnOp.Not, e), span))
+        if self.is_quant():
+            return self.quant_expr()
         return self.comparison()
 
     fn cmp_op(self) -> Option[CmpOp]:

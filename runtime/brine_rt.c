@@ -450,6 +450,36 @@ static void br_panic_claim(void) {
     if (__atomic_exchange_n(&br_panicking, 1, __ATOMIC_SEQ_CST)) br_park();
 }
 
+#ifdef BRINE_LIB
+BR_TLS jmp_buf brine_lib_jmp;
+BR_TLS int brine_lib_armed = 0;
+static BR_TLS char br_lib_err[1024];
+
+void brine_lib_clear_err(void) { br_lib_err[0] = '\0'; }
+
+void brine_lib_set_err(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(br_lib_err, sizeof br_lib_err, fmt, ap);
+    va_end(ap);
+}
+
+void brine_lib_set_err_n(const char *s, int64_t len) {
+    if (!s || len <= 0) {
+        br_lib_err[0] = '\0';
+        return;
+    }
+    size_t n = (size_t)len;
+    if (n >= sizeof br_lib_err) n = sizeof br_lib_err - 1;
+    memcpy(br_lib_err, s, n);
+    br_lib_err[n] = '\0';
+}
+
+BRINE_EXPORT const char *brine_lib_last_error(void) { return br_lib_err; }
+
+BRINE_EXPORT void brine_lib_free(void *p) { free(p); }
+#endif
+
 #define BR_STACK_HELP "every thread has a 64 MB stack: check that the recursion ends, or make it a loop"
 #define BR_OOM_HELP "check where the size comes from (often a wrong count or length), or work on the data in smaller parts"
 
@@ -493,6 +523,13 @@ static const char *br_help(const char *msg) {
 
 /* A panic with a line of help (NULL for none). */
 static BR_NORETURN void br_panic_help(const char *loc, const char *msg, const char *help) {
+#ifdef BRINE_LIB
+    if (brine_lib_armed) {
+        brine_lib_set_err("%s (%s)", msg ? msg : "panic", loc ? loc : "<lib>");
+        brine_lib_armed = 0;
+        longjmp(brine_lib_jmp, 1);
+    }
+#endif
     br_panic_claim();
     /* under the output lock, so other threads' output (the GPU log) can't
      * land in the middle */
@@ -538,6 +575,13 @@ static BR_NORETURN void br_panicf(const char *loc, const char *fmt, ...) {
  * overflowed), at loc when the program's call says where. It allocates
  * nothing: the heap may be exhausted. */
 static BR_NORETURN void br_oom(int64_t n, const char *loc) {
+#ifdef BRINE_LIB
+    if (brine_lib_armed) {
+        brine_lib_set_err("out of memory (%s)", loc ? loc : "<lib>");
+        brine_lib_armed = 0;
+        longjmp(brine_lib_jmp, 1);
+    }
+#endif
     br_panic_claim();
     fflush(stdout);
     if (br_size > 1)
@@ -716,6 +760,13 @@ static void br_exit_record(int64_t code, bool panicked);
 #endif
 #ifndef BRINE_RT_BR /* runtime/rt.br has these */
 void brine_exit(int64_t code) {
+#ifdef BRINE_LIB
+    if (brine_lib_armed) {
+        brine_lib_set_err("brine library called exit(%lld)", (long long)code);
+        brine_lib_armed = 0;
+        longjmp(brine_lib_jmp, 1);
+    }
+#endif
     br_flush();
     br_gpu_settle();
     if (code != 0) br_exit_record(code, false);
@@ -1314,13 +1365,28 @@ static brine_str *br_sub(brine_str *s, int64_t lo, int64_t hi) {
     if (hi - lo == 1) return (brine_str *)&brine_bytes[(unsigned char)s->data[lo]];
     return brine_str_new(s->data + lo, hi - lo);
 }
-/* length of the UTF-8 character starting at p (1 for invalid bytes) */
+/* length of the UTF-8 character starting at p (1 for invalid bytes, RFC 3629) */
 static int64_t br_utf8_len(const unsigned char *p, int64_t avail) {
-    int64_t n = p[0] < 0x80 ? 1 : (p[0] >> 5) == 6 ? 2 : (p[0] >> 4) == 14 ? 3 : (p[0] >> 3) == 30 ? 4 : 1;
-    if (n > avail) return 1;
-    for (int64_t i = 1; i < n; i++)
-        if ((p[i] & 0xc0) != 0x80) return 1;
-    return n;
+    unsigned char b0 = p[0];
+    if (b0 < 0x80) return 1;
+    if (b0 >= 0xc2 && b0 <= 0xdf) {
+        if (avail >= 2 && (p[1] & 0xc0) == 0x80) return 2;
+        return 1;
+    }
+    if (b0 >= 0xe0 && b0 <= 0xef) {
+        if (avail < 3 || (p[1] & 0xc0) != 0x80 || (p[2] & 0xc0) != 0x80) return 1;
+        if (b0 == 0xe0 && p[1] < 0xa0) return 1; /* overlong */
+        if (b0 == 0xed && p[1] >= 0xa0) return 1; /* UTF-16 surrogate */
+        return 3;
+    }
+    if (b0 >= 0xf0 && b0 <= 0xf4) {
+        if (avail < 4 || (p[1] & 0xc0) != 0x80 || (p[2] & 0xc0) != 0x80 || (p[3] & 0xc0) != 0x80)
+            return 1;
+        if (b0 == 0xf0 && p[1] < 0x90) return 1; /* overlong */
+        if (b0 == 0xf4 && p[1] >= 0x90) return 1; /* > U+10FFFF */
+        return 4;
+    }
+    return 1;
 }
 /* whether byte i of s is inside a character, not at its start */
 static inline bool br_mid_char(const brine_str *s, int64_t i) {
@@ -6156,7 +6222,7 @@ static void br_utf8_args(void) {
 }
 #endif
 
-#ifndef BR_WASM
+#if !defined(BR_WASM) && !defined(BRINE_LIB)
 /* The OS gives the first thread a small stack (1 MB on Windows, 8 MB on
  * Linux) while `par` threads get BR_STACK: so that code that works in `par`
  * works outside it too, `main` runs again on a thread of ours. */
@@ -6170,7 +6236,7 @@ static void br_main_thread(void *p) {
 #endif
 
 void brine_rt_init(int argc, char **argv) {
-#ifndef BR_WASM
+#if !defined(BR_WASM) && !defined(BRINE_LIB)
     static int on_our_thread;
     if (!on_our_thread) {
         on_our_thread = 1;
@@ -6195,7 +6261,8 @@ void brine_rt_init(int argc, char **argv) {
     br_argv = argv;
 #ifdef _WIN32
     br_utf8_args();
-    /* output is UTF-8 with LF line endings on every platform */
+    /* stdio is UTF-8 with binary framing on every platform */
+    _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
     SetConsoleOutputCP(CP_UTF8);
@@ -6226,6 +6293,109 @@ void brine_rt_shutdown(void) {
     br_flush();
     if (br_leakcheck) fprintf(stderr, "brine: %lld live objects at exit\n", (long long)BR_LIVE_COUNT());
 }
+
+#ifdef BRINE_LIB
+static int64_t br_utf8_bad(const unsigned char *p, int64_t n);
+
+void brine_lib_init(void) {
+    static int state = 0; /* 0 = uninit, 1 = initializing, 2 = ready */
+    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2) return;
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        br_leakcheck = getenv("BRINE_LEAKCHECK") != NULL;
+        br_heap_init();
+        br_heap_info_init();
+        br_mutex_init(&br_io_mu);
+        br_mutex_init(&br_pool.mu);
+        br_mutex_init(&br_pool.job_lock);
+        br_cond_init(&br_pool.cv_work);
+        br_cond_init(&br_pool.cv_done);
+        br_gpu_setup();
+        __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2) {
+            br_sleep_ms(1);
+        }
+    }
+}
+
+brine_str *brine_lib_str_in(const char *p, int64_t n, const char *name) {
+    if (n < 0 || (n > 0 && !p) || (uint64_t)n > (uint64_t)(INT64_MAX - 64)) {
+        brine_lib_set_err("invalid string argument `%s`", name ? name : "");
+        return NULL;
+    }
+    if (n > 0) {
+        int64_t bad = br_utf8_bad((const unsigned char *)p, n);
+        if (bad >= 0) {
+            brine_lib_set_err("invalid UTF-8 in argument `%s` at byte %lld", name ? name : "", (long long)bad);
+            return NULL;
+        }
+    }
+    return brine_str_new(p ? p : "", n);
+}
+
+int32_t brine_lib_arr_view(brine_arr *view, const void *p, int64_t n, int64_t esz, const char *name) {
+    if (n < 0 || esz <= 0 || (n > 0 && !p) || (uint64_t)n > (uint64_t)INT64_MAX / (uint64_t)esz) {
+        brine_lib_set_err("invalid array argument `%s`", name ? name : "");
+        return 0;
+    }
+    view->rc = 1000000000;
+    view->len = n;
+    view->cap = -1; /* borrowed FFI view: CoW copies on write, never GPU-cached or freed */
+    view->esz = esz;
+    view->retain = NULL;
+    view->release = NULL;
+    view->data = (n > 0) ? (char *)p : NULL;
+    return 1;
+}
+
+int32_t brine_lib_str_out(brine_str *s, char **out_ptr, int64_t *out_len) {
+    if (!out_ptr || !out_len) {
+        brine_str_release(s);
+        brine_lib_set_err("null output pointer");
+        return 2;
+    }
+    int64_t n = s ? s->len : 0;
+    char *buf = (char *)malloc((size_t)n + 1);
+    if (!buf) {
+        brine_str_release(s);
+        brine_lib_set_err("out of memory");
+        return 3;
+    }
+    if (n > 0) memcpy(buf, s->data, (size_t)n);
+    buf[n] = '\0';
+    brine_str_release(s);
+    *out_ptr = buf;
+    *out_len = n;
+    return 0;
+}
+
+int32_t brine_lib_arr_out(brine_arr *a, int64_t esz, void **out_ptr, int64_t *out_len) {
+    if (!out_ptr || !out_len) {
+        brine_arr_release(a);
+        brine_lib_set_err("null output pointer");
+        return 2;
+    }
+    int64_t n = a ? a->len : 0;
+    if (n > 0 && (esz <= 0 || (uint64_t)n > (uint64_t)SIZE_MAX / (uint64_t)esz)) {
+        brine_arr_release(a);
+        brine_lib_set_err("out of memory");
+        return 3;
+    }
+    size_t bytes = (size_t)(n > 0 ? n : 1) * (size_t)esz;
+    void *buf = malloc(bytes);
+    if (!buf) {
+        brine_arr_release(a);
+        brine_lib_set_err("out of memory");
+        return 3;
+    }
+    if (n > 0) memcpy(buf, a->data, (size_t)n * (size_t)esz);
+    brine_arr_release(a);
+    *out_ptr = buf;
+    *out_len = n;
+    return 0;
+}
+#endif
 #endif
 
 /* ============================================================ files and processes */
