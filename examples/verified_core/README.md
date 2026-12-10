@@ -24,7 +24,7 @@ python3 examples/verified_core/demo.py
 ```
 
 The build produces:
-- `build/core.dll` (Windows), `build/core.so` (Linux), or `build/core.dylib` (macOS)
+- `build/core.dll` (Windows), `build/libcore.so` (Linux), or `build/libcore.dylib` (macOS)
 - `build/core.h` — C11 header with exported `struct` typedefs and proven contracts documented on every function
 - `build/core.py` — zero-dependency typed Python 3 module (`ctypes`, `ctypes.Structure` classes, and zero-copy `BrineArray` buffers)
 
