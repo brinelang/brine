@@ -5,6 +5,25 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) 
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-10
+Embeddable verified shared libraries for C and Python, a built-in zero-dependency LSP server, and major prover upgrades with adversarial soundness hardening.
+
+### Added
+- Embeddable verified shared libraries (`export fn` + `brine build --lib` / `--target lib`, error `E0710`): compiles verified modules into native `.so`/`.dylib`/`.dll` shared libraries alongside a C11 header (`.h`) and zero-dependency typed Python 3 bindings (`.py`). Supports scalars, `str`, flat scalar structs (with C11 `_Static_assert` layout verification and Python `ctypes.Structure` classes), flat arrays, `()`, and `Result[T, str]`. Automatically enforces every struct `invariant` and `requires` clause at the untrusted FFI boundary, uses zero-copy copy-on-write input views, returns zero-copy `BrineArray` buffers (PEP 688 `__buffer__` and `__array_interface__`), and isolates panics/OOM via thread-local `setjmp`/`longjmp`.
+- Built-in Language Server (`brine lsp`) over stdio JSON-RPC with live type and proof diagnostics (including counterexamples), hover, go-to-definition, document formatting, quick-fix code actions, and document symbols.
+- Termination proofs with `decreases` clauses on `while` loops and recursive (including mutually recursive) functions (`E0615`), automatically enforced for `RULES.br`-covered code and functions called from specifications.
+- `old(expr)` in `ensures` postconditions to refer to parameter values (including `ref self`) at function entry.
+- Bounded `forall` and `exists` quantifiers over ranges and arrays in contracts, `prove`, `RULES.br`, and runtime `assert`s, with prover tracking through array writes, `.push()`, `[v] * n`, `.sort()`, and `[...]` / `par [...]` comprehensions.
+- Pure user functions and predicates in specifications (unfolded or reasoned about via contracts and congruence), with transitive purity checking (`E0606`) and strict totality enforcement.
+- Float predicates (`x.is_finite()`, `x.is_nan()`, `x.is_inf()`) and sound IEEE-754 finiteness, NaN-freedom, and sign reasoning through arithmetic, `sqrt`, `abs`, `min`/`max`, intervals, and `par [...]`.
+- Symbolic `Option` and `Result` reasoning across `match`, `?`, `is_some`/`is_none`/`is_ok`/`is_err`, `unwrap`/`unwrap_err`/`unwrap_or`, and `ok`/`err`/`ok_or`.
+- Flagship end-to-end example in `examples/verified_core/` (`core.br`, `RULES.br`, `RULES.lock`, `demo.py`) demonstrating a rules-proven Python/C library core.
+
+### Fixed
+- Hardened prover soundness against adversarial edge cases: payload-aware congruence keys for floats (including `-0.0` vs `+0.0`) and enums, strict totality enforcement for spec-called functions (preventing `ensures false` smuggling via infinite loops, `assert`, `unwrap()`, division by zero, or overflow), exact `f32` constant rounding, and sound `f64`/`u128` to `f32` narrowing (including negative underflow to `-0.0` and overflow).
+- Added FFI `int64_t` byte-size overflow guards and aligned both the C and native runtimes on strict RFC 3629 UTF-8 validation (rejecting overlong forms, UTF-16 surrogates, and code points above `U+10FFFF`).
+- Set platform-native shared-library internal names (`DT_SONAME` on Linux, `@rpath/` `install_name` on macOS, PE export name on Windows) and `lib<name>` Unix output stems for `brine build --lib -o` so generated `.so`/`.dylib`/`.dll` artifacts link cleanly from C and never shadow Python wrapper modules.
+
 ## [0.10.0] - 2026-12-09
 Language ergonomics, stdlib helpers, and faster native dev builds and test sharding.
 
@@ -632,7 +651,8 @@ The first version.
 - The compiler is written in brine and builds itself; `bootstrap/brinec.c` builds it
   from scratch with only a C compiler.
 
-[Unreleased]: https://github.com/brinelang/brine/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/brinelang/brine/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/brinelang/brine/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/brinelang/brine/compare/v0.9.2...v0.10.0
 [0.9.2]: https://github.com/brinelang/brine/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/brinelang/brine/compare/v0.9.0...v0.9.1
