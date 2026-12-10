@@ -38,6 +38,8 @@ import xwide
 struct Options:
     # generate a test-runner `main` instead of the program's `main`
     tests: bool
+    # compile `export fn` wrappers instead of `main` (for `brine build --lib`)
+    lib: bool
     # mark statements with their source lines (`Op.Line`) for debuggers
     debug: bool
     # compile `par` bodies for a GPU (not on WebAssembly)
@@ -500,6 +502,8 @@ struct Lower:
                     self.gen_body(f, self.info.fns[f.id].c_name, false)
         if self.opts.tests:
             self.gen_tests()
+        elif self.opts.lib:
+            self.gen_exports()
         else:
             self.gen_main()
         var ci = 0
@@ -1001,6 +1005,160 @@ struct Lower:
         self.cx.fb.ret(code)
         self.funcs.push(self.cx.fb.f)
         self.cx = saved
+
+    fn gen_exports(ref self):
+        var inv_done: {int: bool} = {}
+        for m in self.prog.modules:
+            if m.name == RT:
+                continue
+            for f in m.fns:
+                if f.is_export and not f.is_extern:
+                    let sig = self.info.fns[f.id]
+                    for p in sig.params:
+                        var sid = -1
+                        match p.ty:
+                            case Ty.Struct(id):
+                                sid = id
+                            case Ty.Array(Ty.Struct(id)):
+                                sid = id
+                            case _:
+                                pass
+                        if (
+                            sid >= 0
+                            and sid not in inv_done
+                            and len(self.info.structs[sid].invariants) > 0
+                        ):
+                            inv_done[sid] = true
+                            self.gen_export_inv(sid)
+                    if len(f.requires) > 0:
+                        self.gen_export_req(f)
+                    self.gen_export_call(f)
+
+    fn gen_export_inv(ref self, sid: int):
+        let si = self.info.structs[sid]
+        self.fnd = None
+        self.flocals = si.inv_locals
+        self.rt_body = false
+        self.cx = new_cx(new_func("__brine_exp_inv_" + si.c_name, [K.Ptr], true, K.I64))
+        let a = self.new_local(si.inv_self, Ty.Struct(sid))
+        self.st(a, 0, Ty.Struct(sid), 0)
+        for ii, inv in enumerate(si.invariants):
+            self.push_frame()
+            let cond = self.expr(inv)
+            self.pop_frame()
+            let ok_lbl = self.cx.fb.label()
+            self.cx.fb.br(cond, ok_lbl)
+            let code = self.cx.fb.konst(K.I64, ii + 1)
+            self.cx.fb.ret(code)
+            self.cx.fb.place(ok_lbl)
+        let zero = self.cx.fb.konst(K.I64, 0)
+        self.cx.fb.ret(zero)
+        self.funcs.push(self.cx.fb.f)
+
+    fn gen_export_req(ref self, f: FnDecl):
+        let sig = self.info.fns[f.id]
+        let ks = [self.kind(p.ty) for p in sig.params]
+        self.fnd = Some(f)
+        self.flocals = f.locals
+        self.rt_body = false
+        self.cx = new_cx(new_func("__brine_exp_req_" + f.name, ks, true, K.I64))
+        for i, p in enumerate(sig.params):
+            if i < len(f.param_locals):
+                let id = f.param_locals[i]
+                let a = self.new_local(id, p.ty)
+                self.st(a, 0, p.ty, i)
+        for ri, r in enumerate(f.requires):
+            self.push_frame()
+            let cond = self.expr(r)
+            self.pop_frame()
+            let ok_lbl = self.cx.fb.label()
+            self.cx.fb.br(cond, ok_lbl)
+            let code = self.cx.fb.konst(K.I64, ri + 1)
+            self.cx.fb.ret(code)
+            self.cx.fb.place(ok_lbl)
+        let zero = self.cx.fb.konst(K.I64, 0)
+        self.cx.fb.ret(zero)
+        self.funcs.push(self.cx.fb.f)
+
+    fn gen_export_call(ref self, f: FnDecl):
+        let sig = self.info.fns[f.id]
+        var ks = [self.kind(p.ty) for p in sig.params]
+        var is_res = false
+        var res_ok_v = 0
+        var res_err_v = 0
+        var ok_ty = sig.ret
+        var err_ty = Ty.Str
+        match try_kind(self.info, sig.ret):
+            case Some(TryKind.Res(ok_v, err_v, ok, err)):
+                is_res = true
+                res_ok_v = ok_v
+                res_err_v = err_v
+                ok_ty = ok
+                err_ty = err
+            case _:
+                pass
+        let has_out = ok_ty != Ty.Unit
+        let out_val_i = len(ks)
+        if has_out:
+            ks.push(K.Ptr)
+        let out_err_i = len(ks)
+        if is_res:
+            ks.push(K.Ptr)
+        self.fnd = None
+        self.flocals = []
+        self.rt_body = false
+        self.cx = new_cx(new_func("__brine_exp_call_" + f.name, ks, true, K.I32))
+        var cargs: [int] = []
+        var sret = -1
+        if self.agg(sig.ret):
+            let lay = self.lay(sig.ret)
+            sret = self.cx.fb.temp_mem(lay.size, lay.align)
+            cargs.push(sret)
+        for i in 0..len(sig.params):
+            cargs.push(i)
+        if self.tracks_caller(f.id):
+            cargs.push(self.loc(f.name_span))
+        if is_res:
+            let eid = cg_enum_id(sig.ret)
+            var r = -1
+            if sret >= 0:
+                self.cx.fb.call_void(sig.c_name, cargs)
+                r = sret
+            else:
+                r = self.cx.fb.call(K.Ptr, sig.c_name, cargs)
+            let tag = self.etag(eid, r)
+            let ev = self.cx.fb.konst(self.tagk(eid), res_err_v)
+            let is_err = self.cx.fb.cmp(Op.Eq, tag, ev)
+            let err_lbl = self.cx.fb.label()
+            self.cx.fb.br(is_err, err_lbl)
+            if has_out:
+                let ov = self.ld(r, self.vfield_off(eid, res_ok_v, 0), ok_ty)
+                self.retain(ov, ok_ty)
+                self.st(out_val_i, 0, ok_ty, ov)
+            self.release(r, sig.ret)
+            let ok_code = self.cx.fb.konst(K.I32, 0)
+            self.cx.fb.ret(ok_code)
+            self.cx.fb.place(err_lbl)
+            let em = self.ld(r, self.vfield_off(eid, res_err_v, 0), err_ty)
+            self.retain(em, err_ty)
+            self.cx.fb.store(out_err_i, 0, em)
+            self.release(r, sig.ret)
+            let err_code = self.cx.fb.konst(K.I32, 1)
+            self.cx.fb.ret(err_code)
+        elif has_out:
+            if sret >= 0:
+                self.cx.fb.call_void(sig.c_name, cargs)
+                self.st(out_val_i, 0, sig.ret, sret)
+            else:
+                let rv = self.cx.fb.call(self.kind(sig.ret), sig.c_name, cargs)
+                self.cx.fb.store(out_val_i, 0, rv)
+            let ok_code = self.cx.fb.konst(K.I32, 0)
+            self.cx.fb.ret(ok_code)
+        else:
+            self.cx.fb.call_void(sig.c_name, cargs)
+            let ok_code = self.cx.fb.konst(K.I32, 0)
+            self.cx.fb.ret(ok_code)
+        self.funcs.push(self.cx.fb.f)
 
     fn gen_main(ref self):
         self.fnd = None
@@ -3225,7 +3383,7 @@ struct Lower:
                 self.match_stmt(scrut, cases)
             case StmtKind.LetElse(pat, init, els):
                 self.let_else_stmt(pat, init, els)
-            case StmtKind.While(cond, _, body):
+            case StmtKind.While(cond, _, _, body):
                 if self.twin_while(s, cond, body):
                     return
                 let iend = self.idiom_head(
@@ -4168,7 +4326,7 @@ struct Lower:
         if self.opts.debug or self.cx.lifted or len(self.cx.jx.act) > 0 or self.cx.twin != 0:
             return ids
         match s.kind:
-            case StmtKind.While(_, _, _):
+            case StmtKind.While(_, _, _, _):
                 pass
             case StmtKind.For(_, _, _, _, _, _, is_par):
                 if is_par:
@@ -4688,7 +4846,7 @@ struct Lower:
                     brk = brk or jam.exits(nb, false)
                     cnt = cnt or jam.exits(nb, true)
                 self.jam_restore(before, brk, cnt)
-            case StmtKind.While(cond, _, body):
+            case StmtKind.While(cond, _, _, body):
                 let before = self.jam_copy(self.cx.jx.act)
                 let alive = self.jam_copy(self.cx.jx.act)
                 var cont: [int] = []
@@ -6114,6 +6272,26 @@ struct Lower:
                     self.cx.fb.jmp(head)
                     self.cx.fb.place(out)
                 return t
+            case ExprKind.Quant(is_forall, _, _, iter, body):
+                let acc = self.cx.fb.konst(K.Bool, 1 if is_forall else 0)
+                let dom = self.domain(iter, false)
+                let lc = self.loop_open(dom, e.local)
+                self.push_frame()
+                let v = self.expr(body)
+                self.pop_frame()
+                let skip = self.cx.fb.label()
+                if is_forall:
+                    self.cx.fb.br(v, skip)
+                    let f0 = self.cx.fb.konst(K.Bool, 0)
+                    self.cx.fb.mov(acc, f0)
+                else:
+                    self.cx.fb.brnot(v, skip)
+                    let t1 = self.cx.fb.konst(K.Bool, 1)
+                    self.cx.fb.mov(acc, t1)
+                self.cx.fb.jmp(lc.brk)
+                self.cx.fb.place(skip)
+                self.loop_close(dom, lc)
+                return acc
             case ExprKind.Tuple(es):
                 if len(es) == 0:
                     return self.unit()
@@ -6833,6 +7011,8 @@ struct Lower:
                 let f = "brine_out_sb" if b == Builtin.Print else "brine_err_sb"
                 self.cx.fb.call_void(f, [sb])
                 return self.unit()
+            case Builtin.Old:
+                return self.unit()
             case Builtin.Len:
                 match self.cached_arr(args[0].expr):
                     case Some(c):
@@ -7383,11 +7563,23 @@ struct Lower:
     fn num_method(ref self, m: NumM, r: Expr, args: [Arg], e: Expr) -> int:
         let x = self.expr(r)
         if r.ty.is_float():
-            # `to_bits`: the same bytes, read as an unsigned integer
-            let k = self.kind(e.ty)
-            let p = self.cx.fb.temp_mem(k.size(), k.size())
+            let is32 = r.ty == Ty.Float(FloatTy.F32)
+            let uk = K.U32 if is32 else K.U64
+            let p = self.cx.fb.temp_mem(uk.size(), uk.size())
             self.cx.fb.store(p, 0, x)
-            return self.cx.fb.load(k, p, 0)
+            let bits = self.cx.fb.load(uk, p, 0)
+            if m == NumM.ToBits:
+                return bits
+            let abs_mask = self.cx.fb.konst(uk, 0x7FFFFFFF if is32 else 0x7FFFFFFFFFFFFFFF)
+            let exp_mask = self.cx.fb.konst(uk, 0x7F800000 if is32 else 0x7FF0000000000000)
+            let mag = self.cx.fb.bin(Op.And, uk, bits, abs_mask)
+            match m:
+                case NumM.IsNan:
+                    return self.cx.fb.cmp(Op.Gt, mag, exp_mask)
+                case NumM.IsInf:
+                    return self.cx.fb.cmp(Op.Eq, mag, exp_mask)
+                case _:
+                    return self.cx.fb.cmp(Op.Lt, mag, exp_mask)
         var ik = IntTy.I64
         match r.ty:
             case Ty.Int(k):

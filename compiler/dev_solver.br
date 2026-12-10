@@ -690,3 +690,214 @@ test "counterexamples: none for what is proven or can't be built":
             assert cx(g).is_none(), g
         else:
             cx(g)
+
+# ------------------------------------------------------------ randomized soundness fuzz
+
+struct FuzzRng:
+    s: u64
+
+    fn next(ref self) -> u64:
+        var x = self.s
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        self.s = x
+        return x
+
+    fn ri(ref self, lo: int, hi: int) -> int:
+        let span = u64(hi - lo + 1)
+        return lo + int(self.next() % span)
+
+fn fuzz_lin(ref rng: FuzzRng, big_consts: bool) -> Lin:
+    var ts: [(int, i128)] = []
+    for a in 0..3:
+        let k = rng.ri(-3, 3)
+        if k != 0 and rng.ri(0, 2) != 0:
+            ts.push((a, i128(k)))
+    var c: i128 = i128(rng.ri(-6, 6))
+    if big_consts and rng.ri(0, 7) == 0:
+        let pick = rng.ri(0, 3)
+        if pick == 0:
+            c = 9223372036854775807
+        elif pick == 1:
+            c = -9223372036854775808
+        elif pick == 2:
+            c = I128_MAX
+        else:
+            c = I128_MIN
+    return Lin(c=c, t=ts)
+
+fn fuzz_atom_f(ref rng: FuzzRng, big_consts: bool) -> F:
+    let kind = rng.ri(0, 4)
+    if kind == 0:
+        let ba = rng.ri(3, 4)
+        let bp = rng.ri(0, 1) == 1
+        return F.B(ba, bp)
+    let l = fuzz_lin(ref rng, big_consts)
+    if kind == 1 or kind == 2:
+        return F.ge(l)
+    if kind == 3:
+        return F.eq(l)
+    return F.ne(l)
+
+fn fuzz_f(ref rng: FuzzRng, depth: int, big_consts: bool) -> F:
+    if depth <= 0 or rng.ri(0, 2) == 0:
+        return fuzz_atom_f(ref rng, big_consts)
+    let k = rng.ri(0, 2)
+    if k == 0:
+        return fuzz_f(ref rng, depth - 1, big_consts).not_()
+    let n = rng.ri(2, 3)
+    var xs: [F] = []
+    for _ in 0..n:
+        xs.push(fuzz_f(ref rng, depth - 1, big_consts))
+    return F.and_(xs) if k == 1 else F.or_(xs)
+
+fn eval_lin_small(l: Lin, v0: i128, v1: i128, v2: i128) -> Option[i128]:
+    var acc = l.c
+    for a, coef in l.t:
+        let v = v0 if a == 0 else (v1 if a == 1 else v2)
+        let p = mul_i128(coef, v)?
+        acc = add_i128(acc, p)?
+    return Some(acc)
+
+fn eval_f_small(f: F, v0: i128, v1: i128, v2: i128, b3: bool, b4: bool) -> Option[bool]:
+    match f:
+        case F.True:
+            return Some(true)
+        case F.False:
+            return Some(false)
+        case F.Ge(l):
+            let s = eval_lin_small(l, v0, v1, v2)?
+            return Some(s >= 0)
+        case F.Eq(l):
+            let s = eval_lin_small(l, v0, v1, v2)?
+            return Some(s == 0)
+        case F.Ne(l):
+            let s = eval_lin_small(l, v0, v1, v2)?
+            return Some(s != 0)
+        case F.B(a, pos):
+            if a == 3:
+                return Some(b3 if pos else not b3)
+            if a == 4:
+                return Some(b4 if pos else not b4)
+            return None
+        case F.And(xs):
+            for x in xs:
+                let r = eval_f_small(x, v0, v1, v2, b3, b4)?
+                if not r:
+                    return Some(false)
+            return Some(true)
+        case F.Or(xs):
+            for x in xs:
+                let r = eval_f_small(x, v0, v1, v2, b3, b4)?
+                if r:
+                    return Some(true)
+            return Some(false)
+
+test "randomized brute-force SMT solver and counterexample soundness fuzz":
+    var rng = FuzzRng(s=0x9e3779b97f4a7c15)
+    var proved_small = 0
+    var cx_checked = 0
+    # 1,000 small-domain problems checked exhaustively over every integer/bool world
+    for trial in 0..1000:
+        let lo0: i128 = i128(rng.ri(-3, 0))
+        let hi0: i128 = i128(rng.ri(1, 3))
+        let lo1: i128 = i128(rng.ri(-3, 0))
+        let hi1: i128 = i128(rng.ri(1, 3))
+        let lo2: i128 = i128(rng.ri(-2, 0))
+        let hi2: i128 = i128(rng.ri(0, 2))
+        let ranges: [Option[(i128, i128)]] = [
+            Some((lo0, hi0)),
+            Some((lo1, hi1)),
+            Some((lo2, hi2)),
+            None,
+            None
+        ]
+        let nf = rng.ri(1, 4)
+        var facts: [F] = []
+        for _ in 0..nf:
+            facts.push(fuzz_f(ref rng, 1, false))
+        let goal = fuzz_f(ref rng, 1, false)
+        if prove_(facts, goal, ranges):
+            proved_small += 1
+            var x0 = lo0
+            while x0 <= hi0:
+                var x1 = lo1
+                while x1 <= hi1:
+                    var x2 = lo2
+                    while x2 <= hi2:
+                        for b3 in [false, true]:
+                            for b4 in [false, true]:
+                                var all_ok = true
+                                for f in facts:
+                                    if eval_f_small(f, x0, x1, x2, b3, b4) != Some(true):
+                                        all_ok = false
+                                        break
+                                if all_ok:
+                                    assert (
+                                        eval_f_small(goal, x0, x1, x2, b3, b4) == Some(true)
+                                    ), f"SMT soundness breach on trial {trial}"
+                        x2 += 1
+                    x1 += 1
+                x0 += 1
+        else:
+            match solver.counterexample(facts, goal, ranges):
+                case Some(m):
+                    cx_checked += 1
+                    assert (
+                        solver.eval_model(goal, m) == Some(false)
+                    ), f"bad counterexample goal on trial {trial}"
+                    for f in facts:
+                        assert (
+                            solver.eval_model(f, m) != Some(false)
+                        ), f"bad counterexample fact on trial {trial}"
+                    for ai in 0..3:
+                        match (m.ints.get(ai), ranges[ai]):
+                            case (Some(v), Some((lo, hi))):
+                                assert (
+                                    lo <= v and v <= hi
+                                ), f"counterexample out of range on trial {trial}"
+                            case _:
+                                pass
+                case None:
+                    pass
+    assert proved_small > 100
+    assert cx_checked > 100
+    # 500 extreme-constant (i64/i128 bounds) problems checked on witness points + counterexample consistency
+    let pts: [i128] = [-9223372036854775808, -1, 0, 1, 9223372036854775807]
+    let x2s: [i128] = [0, 1, 255]
+    let big_ranges: [Option[(i128, i128)]] = [
+        Some((-9223372036854775808, 9223372036854775807)),
+        Some((-9223372036854775808, 9223372036854775807)),
+        Some((0, 255)),
+        None,
+        None
+    ]
+    for trial in 0..500:
+        let nf = rng.ri(1, 4)
+        var facts: [F] = []
+        for _ in 0..nf:
+            facts.push(fuzz_f(ref rng, 1, true))
+        let goal = fuzz_f(ref rng, 1, true)
+        if prove_(facts, goal, big_ranges):
+            for x0 in pts:
+                for x1 in pts:
+                    for x2 in x2s:
+                        var all_ok = true
+                        for f in facts:
+                            if eval_f_small(f, x0, x1, x2, false, true) != Some(true):
+                                all_ok = false
+                                break
+                        if all_ok:
+                            let gr = eval_f_small(goal, x0, x1, x2, false, true)
+                            assert gr != Some(
+                                false
+                            ), f"extreme i64/i128 soundness breach on trial {trial}"
+        else:
+            match solver.counterexample(facts, goal, big_ranges):
+                case Some(m):
+                    assert solver.eval_model(goal, m) == Some(false)
+                    for f in facts:
+                        assert solver.eval_model(f, m) != Some(false)
+                case None:
+                    pass
