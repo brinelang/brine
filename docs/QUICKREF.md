@@ -8,11 +8,13 @@ Blocks use `:` plus 4-space indentation. Comments start with `#`.
 ```
 brine new hello && cd hello    # create a project (brine.toml, src/main.br, RULES.br, AGENTS.md)
 brine run                      # build + run          brine run file.br -- args
+brine build --lib --release f  # verified shared library (.dll/.so/.dylib) + .h + .py
 brine check                    # type-check + prove   brine check --report
 brine check --typed            # also require a written type on every variable
 brine check --proven           # also require every runtime check to be proven away
 brine test                     # run test blocks      brine test "name filter"
 brine fmt                      # format               brine fmt --check
+brine lsp                      # Language Server Protocol server over stdio JSON-RPC
 brine spec-diff --base main    # which specs got weaker since a git revision
 brine run --ranks 4            # 4 cooperating processes (world module)
 brine debug file.br            # debug build in gdb/lldb: break file.br:12, step, print x
@@ -770,10 +772,10 @@ fn index_of(xs: [int], target: int) -> int:
             hi = mid
     return -1
 ```
-* `requires`, `ensures`, `invariant` and `prove e` **must** be proven at compile
-  time; if the prover can't, it's an error listing the facts it knew and, when
-  it finds some, values it can't rule out (`len(xs) = 0`): either the code is
-  wrong for them, or it needs a fact that excludes them.
+* `requires`, `ensures`, `invariant`, `decreases` and `prove e` **must** be
+  proven at compile time; if the prover can't, it's an error listing the facts
+  it knew and, when it finds some, values it can't rule out (`len(xs) = 0`):
+  either the code is wrong for them, or it needs a fact that excludes them.
 * A function's `requires` must be able to hold together: `requires n > 0` and
   `requires n < 0` is an error (E0608), since every claim in the body would be
   proven without meaning anything.
@@ -781,35 +783,34 @@ fn index_of(xs: [int], target: int) -> int:
   afterwards. Use it to hand the prover a fact it can't derive itself. When
   `assert a == b` (or another single comparison) fails, the panic shows both
   values (`left: 6`, `right: 10`).
-* Specs may use arithmetic, comparisons, `and`/`or`/`not`, `len`, `abs`, `min`,
-  `max`, fields, indexing, constants and `result`.
+* Specs may use arithmetic, comparisons, `and`/`or`/`not`, `if`/`else`,
+  `forall`/`exists` over ranges and arrays (`forall i in 0..len(xs): ...`,
+  `exists x in xs: ...`), `old(expr)` inside `ensures` (the pre-call value of
+  parameters and `ref` arguments), `len`, `abs`, `min`, `max`, `sqrt`,
+  float predicates (`x.is_nan()`, `x.is_inf()`, `x.is_finite()`), `Option`/`Result`
+  queries (`is_some()`, `is_none()`, `is_ok()`, `is_err()`, `unwrap()`), fields,
+  indexing, constants, `result`, and pure user functions (no I/O, `extern`,
+  `ref` parameters, `assert`, or `panic`/`exit`; every function called in a
+  spec must also be proven panic-free and terminating).
+* `decreases e1, e2, ...` on a `while` loop or recursive function proves
+  termination (E0615): each component must stay `>= 0` and strictly decrease
+  lexicographically on every iteration or recursive call.
 * In `for i in a..b` loops, invariants may mention `i`: they must hold at the start
   of each iteration (and with `i = b` after the loop).
 * Of what a loop changes (down to the fields and array elements it writes), the
   prover knows only what the invariants say; everything else it still knows. A
   call forgets only what the function may change in its `ref` arguments.
 * The prover handles linear integer arithmetic (`+ - ` and multiplication or
-  division by constants), plus products of bounded values (`x * y <= 100` when
-  `0 <= x <= 10` and `0 <= y <= 10`). It never accepts a false claim.
+  division by constants), products of bounded values (`x * y <= 100` when
+  `0 <= x <= 10` and `0 <= y <= 10`), IEEE-754 float finiteness / NaN / sign
+  propagation, McCarthy array writes/pushes/repeats/sorting, and quantified
+  properties over ranges, arrays and `par [...]` comprehensions. It never
+  accepts a false claim.
 * What the prover doesn't see, so a claim that depends on it fails however true
   it is:
-  - a called function's body: it knows a call only through the function's
-    `requires` and `ensures`. A `bool` helper used as a guard
-    (`if is_digit(b):`) tells it nothing unless the helper says
-    `ensures result == (48 <= b <= 57)`;
   - maps: nothing about their contents or length, so `k in m` in a spec can't
     be proven;
-  - a fact about every element of an array (specs have no "for all"), or about
-    an element after `push`, `sort` or a loop that wrote many: a value read
-    back (`let (neg, w) = order[i]`) is then known only by its type. It does
-    know an element a line just wrote, or one a `requires` names
-    (`requires xs[0] >= 0`). Keep the fact next to the value, or test it
-    with an `if`.
-* A proof says that a function doesn't panic or break a spec when it returns,
-  not that it returns. Loops and recursion aren't proven to end, under `proven`
-  and in rules too, so a loop that follows links in input data (a chain of
-  pages in a file, which a hostile file can make a cycle) needs a bound you
-  write: `while page != 0 and steps < max_pages:`.
+  - general non-linear arithmetic or unannotated opaque loops without `invariant`.
 * `brine check --report` lists the runtime checks that remain, `assert`s outside
   `test` blocks included, then the proven checks that still run (marked "proven,
   still runs"; a slice always checks its bounds). With `proven = true` under
@@ -866,9 +867,12 @@ rule "a sensor glitch can never crash the controller":
 * A rule is a block like a `test` whose inputs (`for x: T, ...`) can be any
   value of their types that meets its `requires`; struct invariants hold for
   them, as everywhere. Its body is checked and proven like a function's.
-* **The code a rule covers can't stop the program.** That is everything its body
-  and its `proven` lines call, directly or not: every runtime check there must be
-  proven away (E0607), and it can't reach `panic`, `exit` or `unwrap()` (E0611).
+* **The code a rule covers can't stop the program or loop forever.** That is
+  everything its body and its `proven` lines call, directly or not: every
+  runtime check there must be proven away (E0607), it can't reach `panic`,
+  `exit` or `unwrap()` (E0611), and every `while` loop and recursive cycle must
+  be proven to terminate (E0615; simple loop bounds prove automatically, others
+  use `decreases`).
 * `effects m: ...` is decided over everything `m` calls (E0612). The effects
   are `files`, `console`, `processes`, `clock`, `environment`, `network`, `world`
   and `extern` (C code); `none` allows none of them. `environment` is
@@ -888,9 +892,8 @@ rule "a sensor glitch can never crash the controller":
   for tools). `--explain` renders the rules in plain English, mechanically, for
   the owner to check they say what was meant. `--receipt` writes a summary for a
   pull request, and `--base main` adds what the change approved.
-* What's not covered: a rule holds whenever the code it runs returns (loops and
-  recursion aren't proven to end yet), and running out of memory or stack.
-  `extern fn` C code is trusted, and the receipt lists what each rule reaches.
+* What's not covered: running out of memory or stack, and `extern fn` C code,
+  which is trusted (and listed in the receipt).
 
 ## Modules
 
@@ -932,7 +935,9 @@ file.br` runs the tests of that file and of the modules it imports.
 `brine` running the tests, so a test can run the compiler. A test that runs longer
 than 300 seconds is stopped and fails (`brine test --timeout <seconds>`; 0: no limit).
 
-## C interop
+## C and Python interop
+
+Calling out to C:
 
 ```python
 extern fn rand() -> i32     # declare a C standard library function
@@ -943,3 +948,24 @@ floats, bools or nothing; the types must match the C declaration (`int` is
 `i32`, `size_t` is `u64` on 64-bit targets and `u32` in WebAssembly). A `str`
 reaches C as a NUL-terminated `const char *` copy that lives until the call
 returns (a string containing a NUL byte panics). Strings can't be returned.
+
+Exporting a verified brine library to Python, C, or Rust:
+
+```python
+export fn clamp_batch(xs: [int], lo: int, hi: int) -> [int]:
+    requires lo <= hi
+    ensures len(result) == len(xs)
+    ensures forall i in 0..len(result): lo <= result[i] <= hi
+    return par [max(lo, min(hi, x)) for x in xs]
+```
+Build with `brine build --lib --release file.br -o out/core` (or `--target lib`).
+This emits a self-contained shared library (`.dll`/`.so`/`.dylib`), a C11 header
+(`core.h`), and a zero-dependency typed Python 3 module (`core.py`). Supported
+types are scalars (`i8..i64`, `u8..u64`, `int`, `f32`, `float`, `bool`), `str`,
+flat structs of scalar fields (`Order`), flat arrays `[T]` (including `[Order]`),
+`()`, and `Result[T, str]` return values (`E0710` otherwise). Every `struct
+invariant` and `requires` clause (including pure predicates and `forall`) is
+enforced automatically at the FFI boundary, input arrays are passed as zero-copy
+copy-on-write views, returned arrays come back as zero-copy `BrineArray` buffers
+(`memoryview` / `__array_interface__` / `Sequence`), and panics are isolated
+into error codes / Python `RuntimeError` without killing the host.

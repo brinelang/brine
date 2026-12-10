@@ -1,0 +1,1491 @@
+# `brine lsp`: zero-dependency Language Server Protocol (LSP 3.17) server over
+# stdio JSON-RPC 2.0.
+#
+# Provides live diagnostics (type errors, prover counterexamples, RULES.br
+# coverage & termination), hover (inferred types, contracts, RULES.br badges),
+# go-to-definition, document formatting (`brine fmt`), code actions (quick fixes
+# from `Diag.fixes`), and document symbols — all directly from the compiler's
+# in-memory frontend with unsaved editor buffer overlays.
+from diag import Span, Diag, SourceFile, SourceMap, json_str
+from types import Ty, Res, CallRes, LocalInfo, LocalKind
+from ast import Expr, ExprKind, Stmt, StmtKind, Block, FnDecl, Module, Program
+from ast import children, stmt_exprs, stmt_blocks
+from info import ProgramInfo, FnSig, StructInfo, EnumInfo, PRELUDE, RT
+from driver import FrontOpts, Frontend, Source, VERSION, path_key
+import driver
+import fmt
+import project
+import rules
+
+extern fn getchar() -> i32
+
+# ================================================================ minimal JSON
+
+enum JVal:
+    Null
+    Bool(b: bool)
+    Int(n: int)
+    Str(s: str)
+    Arr(xs: [JVal])
+    Obj(ks: [str], vs: [JVal])
+
+    fn get(self, key: str) -> Option[JVal]:
+        match self:
+            case JVal.Obj(ks, vs):
+                for i in 0..len(ks):
+                    if ks[i] == key:
+                        return Some(vs[i])
+                return None
+            case _:
+                return None
+
+    fn get_str(self, key: str) -> str:
+        match self.get(key):
+            case Some(JVal.Str(s)):
+                return s
+            case _:
+                return ""
+
+    fn as_str(self) -> Option[str]:
+        match self:
+            case JVal.Str(s):
+                return Some(s)
+            case _:
+                return None
+
+    fn as_int(self) -> Option[int]:
+        match self:
+            case JVal.Int(n):
+                return Some(n)
+            case _:
+                return None
+
+    fn as_arr(self) -> Option[[JVal]]:
+        match self:
+            case JVal.Arr(xs):
+                return Some(xs)
+            case _:
+                return None
+
+struct JParser:
+    bs: [u8]
+    i: int
+
+    fn skip_ws(ref self):
+        while self.i < len(self.bs):
+            let b = int(self.bs[self.i])
+            if b == 32 or b == 9 or b == 10 or b == 13:
+                self.i += 1
+            else:
+                break
+
+    fn peek(self) -> int:
+        if self.i < len(self.bs):
+            return int(self.bs[self.i])
+        return -1
+
+    fn hex4(ref self) -> Option[int]:
+        if self.i + 4 > len(self.bs):
+            return None
+        var v = 0
+        for _ in 0..4:
+            let b = int(self.bs[self.i])
+            self.i += 1
+            var d = -1
+            if 48 <= b and b <= 57:
+                d = b - 48
+            elif 97 <= b and b <= 102:
+                d = b - 87
+            elif 65 <= b and b <= 70:
+                d = b - 55
+            else:
+                return None
+            v = v * 16 + d
+        return Some(v)
+
+    fn parse_str(ref self) -> Option[str]:
+        if self.peek() != 34:
+            return None
+        self.i += 1
+        var out: [u8] = []
+        while self.i < len(self.bs):
+            let b = int(self.bs[self.i])
+            self.i += 1
+            if b == 34:
+                match str.from_utf8(out):
+                    case Ok(s):
+                        return Some(s)
+                    case Err(_):
+                        return None
+            if b == 92:
+                if self.i >= len(self.bs):
+                    return None
+                let e = int(self.bs[self.i])
+                self.i += 1
+                if e == 34:
+                    out.push(u8(34))
+                elif e == 92:
+                    out.push(u8(92))
+                elif e == 47:
+                    out.push(u8(47))
+                elif e == 98:
+                    out.push(u8(8))
+                elif e == 102:
+                    out.push(u8(12))
+                elif e == 110:
+                    out.push(u8(10))
+                elif e == 114:
+                    out.push(u8(13))
+                elif e == 116:
+                    out.push(u8(9))
+                elif e == 117:
+                    var cp = self.hex4()?
+                    # UTF-16 surrogate pair
+                    if (
+                        0xd800 <= cp
+                        and cp <= 0xdbff
+                        and self.i + 6 <= len(self.bs)
+                        and int(self.bs[self.i]) == 92
+                        and int(self.bs[self.i + 1]) == 117
+                    ):
+                        self.i += 2
+                        let lo = self.hex4()?
+                        if 0xdc00 <= lo and lo <= 0xdfff:
+                            cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00)
+                    push_utf8(cp, ref out)
+                else:
+                    out.push(u8(e))
+            else:
+                out.push(u8(b))
+        return None
+
+    fn parse_val(ref self) -> Option[JVal]:
+        self.skip_ws()
+        let b = self.peek()
+        if b < 0:
+            return None
+        if b == 34:
+            return Some(JVal.Str(self.parse_str()?))
+        if b == 123:
+            self.i += 1
+            var ks: [str] = []
+            var vs: [JVal] = []
+            self.skip_ws()
+            if self.peek() == 125:
+                self.i += 1
+                return Some(JVal.Obj(ks, vs))
+            while true:
+                self.skip_ws()
+                let k = self.parse_str()?
+                self.skip_ws()
+                if self.peek() != 58:
+                    return None
+                self.i += 1
+                let v = self.parse_val()?
+                ks.push(k)
+                vs.push(v)
+                self.skip_ws()
+                let sep = self.peek()
+                if sep == 44:
+                    self.i += 1
+                elif sep == 125:
+                    self.i += 1
+                    return Some(JVal.Obj(ks, vs))
+                else:
+                    return None
+        if b == 91:
+            self.i += 1
+            var xs: [JVal] = []
+            self.skip_ws()
+            if self.peek() == 93:
+                self.i += 1
+                return Some(JVal.Arr(xs))
+            while true:
+                let v = self.parse_val()?
+                xs.push(v)
+                self.skip_ws()
+                let sep = self.peek()
+                if sep == 44:
+                    self.i += 1
+                elif sep == 93:
+                    self.i += 1
+                    return Some(JVal.Arr(xs))
+                else:
+                    return None
+        if b == 116:
+            if self.i + 4 <= len(self.bs):
+                self.i += 4
+                return Some(JVal.Bool(true))
+            return None
+        if b == 102:
+            if self.i + 5 <= len(self.bs):
+                self.i += 5
+                return Some(JVal.Bool(false))
+            return None
+        if b == 110:
+            if self.i + 4 <= len(self.bs):
+                self.i += 4
+                return Some(JVal.Null)
+            return None
+        if b == 45 or (48 <= b and b <= 57):
+            var neg = false
+            if b == 45:
+                neg = true
+                self.i += 1
+            var n = 0
+            var any_d = false
+            while self.i < len(self.bs):
+                let d = int(self.bs[self.i])
+                if 48 <= d and d <= 57:
+                    n = n * 10 + (d - 48)
+                    any_d = true
+                    self.i += 1
+                else:
+                    break
+            if not any_d:
+                return None
+            # skip optional fraction/exponent cleanly
+            if self.peek() == 46:
+                self.i += 1
+                while self.i < len(self.bs) and 48 <= int(self.bs[self.i]) <= 57:
+                    self.i += 1
+            if self.peek() == 101 or self.peek() == 69:
+                self.i += 1
+                if self.peek() == 43 or self.peek() == 45:
+                    self.i += 1
+                while self.i < len(self.bs) and 48 <= int(self.bs[self.i]) <= 57:
+                    self.i += 1
+            return Some(JVal.Int(-n if neg else n))
+        return None
+
+fn push_utf8(cp: int, ref out: [u8]):
+    if cp < 0 or cp > 0x10ffff:
+        return
+    if cp < 0x80:
+        out.push(u8(cp))
+    elif cp < 0x800:
+        out.push(u8(0xc0 | (cp >> 6)))
+        out.push(u8(0x80 | (cp & 0x3f)))
+    elif cp < 0x10000:
+        out.push(u8(0xe0 | (cp >> 12)))
+        out.push(u8(0x80 | ((cp >> 6) & 0x3f)))
+        out.push(u8(0x80 | (cp & 0x3f)))
+    else:
+        out.push(u8(0xf0 | (cp >> 18)))
+        out.push(u8(0x80 | ((cp >> 12) & 0x3f)))
+        out.push(u8(0x80 | ((cp >> 6) & 0x3f)))
+        out.push(u8(0x80 | (cp & 0x3f)))
+
+fn parse_json(text: str) -> Option[JVal]:
+    var p = JParser(bs=text.bytes(), i=0)
+    return p.parse_val()
+
+fn j_obj(fields: [(str, str)]) -> str:
+    var ps: [str] = []
+    for k, v in fields:
+        ps.push(json_str(k) + ":" + v)
+    return "{" + ",".join(ps) + "}"
+
+fn j_arr(items: [str]) -> str:
+    return "[" + ",".join(items) + "]"
+
+fn j_id(v: JVal) -> str:
+    match v:
+        case JVal.Int(n):
+            return f"{n}"
+        case JVal.Str(s):
+            return json_str(s)
+        case _:
+            return "null"
+
+# ================================================================ stdio framing
+
+fn parse_pos_int(s: str) -> Option[int]:
+    let t = s.strip()
+    if len(t) == 0:
+        return None
+    var n = 0
+    for b in t.bytes():
+        let d = int(b)
+        if d < 48 or d > 57:
+            return None
+        n = n * 10 + (d - 48)
+    return Some(n)
+
+fn read_stdin_line() -> Option[str]:
+    var bs: [u8] = []
+    while true:
+        let ch = int(getchar())
+        if ch < 0:
+            if len(bs) == 0:
+                return None
+            break
+        if ch == 10:
+            break
+        if ch != 13:
+            bs.push(u8(ch))
+    match str.from_utf8(bs):
+        case Ok(s):
+            return Some(s)
+        case Err(_):
+            return Some("")
+
+fn read_lsp_message() -> Option[str]:
+    var content_len = -1
+    var saw_header = false
+    while true:
+        match read_stdin_line():
+            case None:
+                return None
+            case Some(line):
+                let trimmed = line.strip()
+                if len(trimmed) == 0:
+                    if saw_header:
+                        break
+                    continue
+                saw_header = true
+                let low = trimmed.lower()
+                if low.starts_with("content-length:"):
+                    match parse_pos_int(trimmed[15:]):
+                        case Some(n):
+                            content_len = n
+                        case None:
+                            pass
+    if content_len <= 0:
+        return None
+    var bs: [u8] = []
+    var i = 0
+    while i < content_len:
+        let ch = int(getchar())
+        if ch < 0:
+            return None
+        bs.push(u8(ch))
+        i += 1
+    match str.from_utf8(bs):
+        case Ok(body):
+            return Some(body)
+        case Err(_):
+            return None
+
+fn write_lsp_message(json: str):
+    let payload = json.bytes()
+    let header = f"Content-Length: {len(payload)}\r\n\r\n"
+    print(header + json, end="")
+    flush()
+
+fn send_response(id_json: str, result_json: str):
+    write_lsp_message(j_obj([("jsonrpc", "\"2.0\""), ("id", id_json), ("result", result_json)]))
+
+fn send_notification(method: str, params_json: str):
+    write_lsp_message(
+        j_obj([("jsonrpc", "\"2.0\""), ("method", json_str(method)), ("params", params_json)])
+    )
+
+# ================================================================ URI & positions
+
+fn hex_digit(b: int) -> int:
+    if 48 <= b and b <= 57:
+        return b - 48
+    if 97 <= b and b <= 102:
+        return b - 87
+    if 65 <= b and b <= 70:
+        return b - 55
+    return -1
+
+fn pct_decode(s: str) -> str:
+    let bs = s.bytes()
+    var out: [u8] = []
+    var i = 0
+    while i < len(bs):
+        let b = int(bs[i])
+        if b == 37 and i + 2 < len(bs):
+            let h1 = hex_digit(int(bs[i + 1]))
+            let h2 = hex_digit(int(bs[i + 2]))
+            if h1 >= 0 and h2 >= 0:
+                out.push(u8(h1 * 16 + h2))
+                i += 3
+                continue
+        out.push(u8(b))
+        i += 1
+    match str.from_utf8(out):
+        case Ok(t):
+            return t
+        case Err(_):
+            return s
+
+fn hex_byte(v: int) -> str:
+    let ds = "0123456789ABCDEF"
+    return "%" + ds[(v >> 4) & 15] + ds[v & 15]
+
+fn uri_to_path(uri: str) -> str:
+    var p = uri
+    if p.starts_with("file://"):
+        p = p[7:]
+        # strip optional `localhost` authority
+        if p.starts_with("localhost/"):
+            p = p[9:]
+    p = pct_decode(p)
+    if (os.name() == "windows" and len(p) >= 3 and p[0] == "/" and p[2] == ":"):
+        p = p[1:]
+    return p
+
+fn path_to_uri(path: str) -> str:
+    var p = path
+    match os.abs_path(path):
+        case Ok(a):
+            p = a
+        case Err(_):
+            pass
+    p = p.replace("\\", "/")
+    var enc = ""
+    for b in p.bytes():
+        let v = int(b)
+        if v == 32 or v == 37 or v == 35 or v == 63:
+            enc += hex_byte(v)
+        else:
+            match str.from_utf8([b]):
+                case Ok(ch):
+                    enc += ch
+                case Err(_):
+                    enc += hex_byte(v)
+    if len(enc) >= 2 and enc[1] == ":":
+        return "file:///" + enc
+    if enc.starts_with("/"):
+        return "file://" + enc
+    return "file:///" + enc
+
+# Byte offset -> 0-based LSP `(line, utf16_char)`.
+fn offset_to_pos(sf: SourceFile, off: int) -> (int, int):
+    let o = max(0, min(off, len(sf.bytes)))
+    var lo = 0
+    var hi = len(sf.line_starts)
+    while hi - lo > 1:
+        let mid = lo + (hi - lo) / 2
+        if sf.line_starts[mid] <= o:
+            lo = mid
+        else:
+            hi = mid
+    let start = sf.line_starts[lo]
+    var col = 0
+    var i = start
+    while i < o:
+        let b = int(sf.bytes[i])
+        if b < 0x80:
+            col += 1
+            i += 1
+        elif b < 0xe0:
+            col += 1
+            i += 2
+        elif b < 0xf0:
+            col += 1
+            i += 3
+        else:
+            col += 2
+            i += 4
+    return (lo, col)
+
+# 0-based LSP `(line, utf16_char)` -> byte offset in `sf`.
+fn pos_to_offset(sf: SourceFile, line: int, col: int) -> int:
+    if len(sf.line_starts) == 0:
+        return 0
+    let li = max(0, min(line, len(sf.line_starts) - 1))
+    var i = sf.line_starts[li]
+    let limit = sf.line_starts[li + 1] if li + 1 < len(sf.line_starts) else len(sf.bytes)
+    var c = 0
+    while i < limit and c < col:
+        let b = int(sf.bytes[i])
+        if b == 10 or b == 13:
+            break
+        if b < 0x80:
+            c += 1
+            i += 1
+        elif b < 0xe0:
+            c += 1
+            i += 2
+        elif b < 0xf0:
+            c += 1
+            i += 3
+        else:
+            c += 2
+            i += 4
+    return min(i, len(sf.bytes))
+
+fn pos_json(line: int, col: int) -> str:
+    return j_obj([("line", f"{line}"), ("character", f"{col}")])
+
+fn span_to_range_json(sm: SourceMap, sp: Span) -> str:
+    if not sm.has_file(sp.file):
+        return j_obj([("start", pos_json(0, 0)), ("end", pos_json(0, 0))])
+    let sf = sm.file(sp.file)
+    let (sl, sc) = offset_to_pos(sf, sp.lo)
+    let (el, ec) = offset_to_pos(sf, max(sp.lo, sp.hi))
+    return j_obj([("start", pos_json(sl, sc)), ("end", pos_json(el, ec))])
+
+fn span_contains(sp: Span, file: int, off: int) -> bool:
+    return sp.file == file and sp.lo <= off and off <= sp.hi
+
+fn span_len(sp: Span) -> int:
+    return max(0, sp.hi - sp.lo)
+
+fn snippet_of(sm: SourceMap, sp: Span) -> str:
+    if not sm.has_file(sp.file):
+        return ""
+    let src = sm.file(sp.file).text
+    if sp.lo < 0 or sp.hi < sp.lo or sp.hi > len(src):
+        return ""
+    return " ".join(src[sp.lo:sp.hi].strip().lines())
+
+# ================================================================ AST query (hover & definition)
+
+struct Hit:
+    span: Span
+    hover: str
+    def_span: Option[Span]
+
+fn pick_tighter(cur: Option[Hit], cand: Hit) -> Option[Hit]:
+    match cur:
+        case None:
+            return Some(cand)
+        case Some(prev):
+            if span_len(cand.span) <= span_len(prev.span):
+                return Some(cand)
+            return cur
+
+fn fn_hover_doc(fe: Frontend, info: ProgramInfo, fid: int) -> str:
+    if fid < 0 or fid >= len(info.fns):
+        return ""
+    let sig = info.fns[fid]
+    var ps: [str] = []
+    for p in sig.params:
+        let pref = "ref " if p.by_ref else ""
+        ps.push(f"{pref}{p.name}: " + info.ty_name(p.ty))
+    let ret = "" if sig.ret == Ty.Unit else " -> " + info.ty_name(sig.ret)
+    let exp = "export " if sig.is_export else ("extern " if sig.is_extern else "")
+    var md = f"```brine\n{exp}fn {sig.name}(" + ", ".join(ps) + f"){ret}\n```"
+    # Attach contracts and RULES.br coverage if available
+    match fe.prog:
+        case Some(prog):
+            for m in prog.modules:
+                for f in m.fns:
+                    if f.id == fid:
+                        var cl: [str] = []
+                        for r in f.requires:
+                            cl.push("requires " + snippet_of(fe.sm, r.span))
+                        for en in f.ensures:
+                            cl.push("ensures " + snippet_of(fe.sm, en.span))
+                        if len(f.decreases) > 0:
+                            let ds = ", ".join([snippet_of(fe.sm, d.span) for d in f.decreases])
+                            cl.push("decreases " + ds)
+                        if len(cl) > 0:
+                            md += "\n\n```brine\n" + "\n".join(cl) + "\n```"
+                        break
+        case None:
+            pass
+    let cov = driver.covered_rules(fe)
+    if 0 <= fid < len(cov) and cov[fid] != "":
+        md += f"\n\nVerified under `RULES.br` rule **\"{cov[fid]}\"** (panic-free & terminating)."
+    return md
+
+fn struct_hover_doc(fe: Frontend, info: ProgramInfo, sid: int) -> str:
+    if sid < 0 or sid >= len(info.structs):
+        return ""
+    let si = info.structs[sid]
+    var lines = [f"struct {si.name}:"]
+    for fname, ft in si.fields:
+        lines.push(f"    {fname}: " + info.ty_name(ft))
+    for inv in si.invariants:
+        lines.push("    invariant " + snippet_of(fe.sm, inv.span))
+    return "```brine\n" + "\n".join(lines) + "\n```"
+
+fn enum_hover_doc(info: ProgramInfo, eid: int) -> str:
+    if eid < 0 or eid >= len(info.enums):
+        return ""
+    let ei = info.enums[eid]
+    var lines = [f"enum {ei.name}:"]
+    for v in ei.variants:
+        if len(v.fields) == 0:
+            lines.push(f"    {v.name}")
+        else:
+            let fs = ", ".join([f"{fnm}: " + info.ty_name(ft) for fnm, ft in v.fields])
+            lines.push(f"    {v.name}({fs})")
+    return "```brine\n" + "\n".join(lines) + "\n```"
+
+fn local_kw(k: LocalKind) -> str:
+    match k:
+        case LocalKind.Var:
+            return "var"
+        case LocalKind.Param | LocalKind.RefParam:
+            return "param"
+        case _:
+            return "let"
+
+fn search_expr(
+    e: Expr,
+    fe: Frontend,
+    info: ProgramInfo,
+    locals: [LocalInfo],
+    file: int,
+    off: int,
+    ref best: Option[Hit]
+):
+    if not span_contains(e.span, file, off):
+        return
+    # Check children first for tighter inner expressions, then consider this node
+    var matched_res = false
+    match e.cres:
+        case CallRes.Fn(id) | CallRes.Method(id):
+            if 0 <= id < len(info.fns):
+                var target_sp = e.span
+                match e.kind:
+                    case ExprKind.MethodCall(_, _, nsp, _):
+                        if span_contains(nsp, file, off):
+                            target_sp = nsp
+                    case ExprKind.Call(callee, _):
+                        if span_contains(callee.span, file, off):
+                            target_sp = callee.span
+                    case _:
+                        pass
+                if span_contains(target_sp, file, off):
+                    best = pick_tighter(
+                        best,
+                        Hit(
+                            span=target_sp,
+                            hover=fn_hover_doc(fe, info, id),
+                            def_span=Some(info.fns[id].span)
+                        )
+                    )
+                    matched_res = true
+        case CallRes.Ctor(sid):
+            if 0 <= sid < len(info.structs):
+                var target_sp = e.span
+                match e.kind:
+                    case ExprKind.Call(callee, _):
+                        if span_contains(callee.span, file, off):
+                            target_sp = callee.span
+                    case _:
+                        pass
+                if span_contains(target_sp, file, off):
+                    best = pick_tighter(
+                        best,
+                        Hit(
+                            span=target_sp,
+                            hover=struct_hover_doc(fe, info, sid),
+                            def_span=Some(info.structs[sid].span)
+                        )
+                    )
+                    matched_res = true
+        case _:
+            pass
+    if not matched_res:
+        match e.res:
+            case Res.Local(lid):
+                if 0 <= lid < len(locals):
+                    let li = locals[lid]
+                    let kw = local_kw(li.kind)
+                    let doc = f"```brine\n{kw} {li.name}: " + info.ty_name(li.ty) + "\n```"
+                    best = pick_tighter(best, Hit(span=e.span, hover=doc, def_span=Some(li.span)))
+            case Res.Fn(id):
+                if 0 <= id < len(info.fns):
+                    best = pick_tighter(
+                        best,
+                        Hit(
+                            span=e.span,
+                            hover=fn_hover_doc(fe, info, id),
+                            def_span=Some(info.fns[id].span)
+                        )
+                    )
+            case Res.Struct(sid):
+                if 0 <= sid < len(info.structs):
+                    best = pick_tighter(
+                        best,
+                        Hit(
+                            span=e.span,
+                            hover=struct_hover_doc(fe, info, sid),
+                            def_span=Some(info.structs[sid].span)
+                        )
+                    )
+            case Res.Enum(eid):
+                if 0 <= eid < len(info.enums):
+                    best = pick_tighter(
+                        best,
+                        Hit(
+                            span=e.span,
+                            hover=enum_hover_doc(info, eid),
+                            def_span=Some(info.enums[eid].span)
+                        )
+                    )
+            case Res.Variant(eid, vi):
+                if 0 <= eid < len(info.enums):
+                    let ei = info.enums[eid]
+                    let vsp = ei.variants[vi].span if 0 <= vi < len(ei.variants) else ei.span
+                    let vlbl = ei.variant_label(vi) if 0 <= vi < len(ei.variants) else ei.name
+                    let doc = f"```brine\n{vlbl}: {ei.name}\n```"
+                    best = pick_tighter(best, Hit(span=e.span, hover=doc, def_span=Some(vsp)))
+            case Res.Const(cid):
+                if 0 <= cid < len(info.consts):
+                    let ci = info.consts[cid]
+                    let doc = f"```brine\nconst {ci.name}: " + info.ty_name(ci.ty) + "\n```"
+                    best = pick_tighter(best, Hit(span=e.span, hover=doc, def_span=Some(ci.span)))
+            case _:
+                if not e.ty.is_error() and e.ty != Ty.Unknown:
+                    let doc = "```brine\n" + info.ty_name(e.ty) + "\n```"
+                    best = pick_tighter(best, Hit(span=e.span, hover=doc, def_span=None))
+    match e.kind:
+        case ExprKind.Field(recv, fname, fsp):
+            if span_contains(fsp, file, off):
+                let doc = f"```brine\n(field) {fname}: " + info.ty_name(e.ty) + "\n```"
+                var dsp: Option[Span] = None
+                match recv.ty:
+                    case Ty.Struct(sid):
+                        if 0 <= sid < len(info.structs):
+                            dsp = Some(info.structs[sid].span)
+                    case _:
+                        pass
+                best = pick_tighter(best, Hit(span=fsp, hover=doc, def_span=dsp))
+        case _:
+            pass
+    for c in children(e):
+        search_expr(c, fe, info, locals, file, off, ref best)
+
+fn search_block(
+    b: Block,
+    fe: Frontend,
+    info: ProgramInfo,
+    locals: [LocalInfo],
+    file: int,
+    off: int,
+    ref best: Option[Hit]
+):
+    for s in b.stmts:
+        for e in stmt_exprs(s):
+            search_expr(e, fe, info, locals, file, off, ref best)
+        for sb in stmt_blocks(s):
+            search_block(sb, fe, info, locals, file, off, ref best)
+
+fn query_at(fe: Frontend, file: int, off: int) -> Option[Hit]:
+    let prog = fe.prog?
+    let info = fe.info?
+    var best: Option[Hit] = None
+    for m in prog.modules:
+        if m.file != file:
+            continue
+        for f in m.fns:
+            if span_contains(f.name_span, file, off) and 0 <= f.id < len(info.fns):
+                best = pick_tighter(
+                    best,
+                    Hit(
+                        span=f.name_span,
+                        hover=fn_hover_doc(fe, info, f.id),
+                        def_span=Some(f.name_span)
+                    )
+                )
+            for li in f.locals:
+                if span_contains(li.span, file, off):
+                    let kw = local_kw(li.kind)
+                    let doc = f"```brine\n{kw} {li.name}: " + info.ty_name(li.ty) + "\n```"
+                    best = pick_tighter(best, Hit(span=li.span, hover=doc, def_span=Some(li.span)))
+            for r in f.requires:
+                search_expr(r, fe, info, f.locals, file, off, ref best)
+            for en in f.ensures:
+                search_expr(en, fe, info, f.locals, file, off, ref best)
+            for d in f.decreases:
+                search_expr(d, fe, info, f.locals, file, off, ref best)
+            search_block(f.body, fe, info, f.locals, file, off, ref best)
+        for t in m.tests:
+            for r in t.requires:
+                search_expr(r, fe, info, t.locals, file, off, ref best)
+            for en in t.ensures:
+                search_expr(en, fe, info, t.locals, file, off, ref best)
+            search_block(t.body, fe, info, t.locals, file, off, ref best)
+        for s in m.structs:
+            if span_contains(s.span, file, off):
+                for sid, si in enumerate(info.structs):
+                    if si.span == s.span:
+                        best = pick_tighter(
+                            best,
+                            Hit(
+                                span=s.span,
+                                hover=struct_hover_doc(fe, info, sid),
+                                def_span=Some(si.span)
+                            )
+                        )
+                        for inv in si.invariants:
+                            search_expr(inv, fe, info, si.inv_locals, file, off, ref best)
+                        break
+        for e in m.enums:
+            if span_contains(e.span, file, off):
+                for eid, ei in enumerate(info.enums):
+                    if ei.span == e.span:
+                        best = pick_tighter(
+                            best,
+                            Hit(
+                                span=e.span,
+                                hover=enum_hover_doc(info, eid),
+                                def_span=Some(ei.span)
+                            )
+                        )
+                        break
+        for c in m.consts:
+            if span_contains(c.span, file, off):
+                for ci in info.consts:
+                    if ci.span == c.span:
+                        let doc = f"```brine\nconst {ci.name}: " + info.ty_name(ci.ty) + "\n```"
+                        best = pick_tighter(
+                            best,
+                            Hit(span=c.span, hover=doc, def_span=Some(ci.span))
+                        )
+                        break
+    return best
+
+# ================================================================ server state
+
+struct Server:
+    docs: {str: str}
+    uris: {str: str}
+    paths: {str: str}
+    # doc path_key -> latest Frontend covering that doc
+    frontends: {str: Frontend}
+    # doc path_key -> SourceMap file id in `frontends[key]`
+    file_ids: {str: int}
+    # doc path_key -> cached diagnostics for codeAction
+    last_diags: {str: [Diag]}
+    shutdown_req: bool
+
+fn new_server() -> Server:
+    return Server(
+        docs={},
+        uris={},
+        paths={},
+        frontends={},
+        file_ids={},
+        last_diags={},
+        shutdown_req=false
+    )
+
+fn find_file_in_sm(sm: SourceMap, key: str) -> int:
+    for i, sf in enumerate(sm.files):
+        if path_key(sf.path) == key:
+            return i
+    return -1
+
+fn diag_message(d: Diag) -> str:
+    var parts = [d.msg]
+    if len(d.labels) > 0 and d.labels[0].msg != "":
+        parts.push(d.labels[0].msg)
+    for n in d.notes:
+        parts.push("note: " + n)
+    for h in d.help:
+        parts.push("help: " + h)
+    return "\n".join(parts)
+
+fn diag_to_lsp(d: Diag, sm: SourceMap, uri_by_key: {str: str}) -> str:
+    let sp = d.span()
+    let sev = "1" if d.is_error() else "2"
+    var fields = [
+        ("range", span_to_range_json(sm, sp)),
+        ("severity", sev),
+        ("source", "\"brine\""),
+        ("message", json_str(diag_message(d)))
+    ]
+    if d.code != "":
+        fields.push(("code", json_str(d.code)))
+    if len(d.labels) > 1:
+        var rels: [str] = []
+        for i in 1..len(d.labels):
+            let lb = d.labels[i]
+            if sm.has_file(lb.span.file):
+                let fk = path_key(sm.file(lb.span.file).path)
+                let luri = uri_by_key.get(fk).unwrap_or(path_to_uri(sm.file(lb.span.file).path))
+                let loc = j_obj(
+                    [("uri", json_str(luri)), ("range", span_to_range_json(sm, lb.span))]
+                )
+                rels.push(j_obj([("location", loc), ("message", json_str(lb.msg))]))
+        if len(rels) > 0:
+            fields.push(("relatedInformation", j_arr(rels)))
+    return j_obj(fields)
+
+fn doc_symbol_json(
+    name: str,
+    kind: int,
+    sp: Span,
+    sel: Span,
+    sm: SourceMap,
+    children_js: [str]
+) -> str:
+    var fields = [
+        ("name", json_str(name)),
+        ("kind", f"{kind}"),
+        ("range", span_to_range_json(sm, sp)),
+        ("selectionRange", span_to_range_json(sm, sel))
+    ]
+    if len(children_js) > 0:
+        fields.push(("children", j_arr(children_js)))
+    return j_obj(fields)
+
+fn analyze_and_publish(ref srv: Server, uri: str):
+    let path = uri_to_path(uri)
+    let key = path_key(path)
+    srv.uris[key] = uri
+    srv.paths[key] = path
+    let src = Source(rev=None, extra={}, also=[], overrides=srv.docs)
+    # Try project entry if this file belongs to a `brine.toml` project
+    var opts = FrontOpts(
+        verify=true,
+        need_main=false,
+        check_main=false,
+        typed=false,
+        proven=false,
+        strict_rules=false
+    )
+    var entry = path
+    var use_proj = false
+    let dir = driver.dir_of(path)
+    match project.find(dir if dir != "" else "."):
+        case Some(Ok(p)):
+            let pm = project.join(p.root, p.main)
+            if file_exists(pm):
+                opts = FrontOpts(
+                    verify=true,
+                    need_main=false,
+                    check_main=false,
+                    typed=p.typed,
+                    proven=p.proven,
+                    strict_rules=false
+                )
+                entry = pm
+                use_proj = true
+        case _:
+            pass
+    var fe = driver.frontend_at(entry, opts, src)
+    var fid = find_file_in_sm(fe.sm, key)
+    if fid < 0 and use_proj:
+        # Standalone file (e.g. under tests/ or examples/) not imported by project main
+        fe = driver.frontend_at(
+            path,
+            FrontOpts(
+                verify=true,
+                need_main=false,
+                check_main=false,
+                typed=false,
+                proven=false,
+                strict_rules=false
+            ),
+            src
+        )
+        fid = find_file_in_sm(fe.sm, key)
+    srv.frontends[key] = fe
+    if fid >= 0:
+        srv.file_ids[key] = fid
+    # Bucket diagnostics by file key
+    var by_file: {str: [Diag]} = {}
+    by_file[key] = []
+    for d in fe.diags:
+        var dk = key
+        if len(d.labels) > 0 and fe.sm.has_file(d.labels[0].span.file):
+            dk = path_key(fe.sm.file(d.labels[0].span.file).path)
+        match by_file.get(dk):
+            case Some(ds):
+                var ds2 = ds
+                ds2.push(d)
+                by_file[dk] = ds2
+            case None:
+                by_file[dk] = [d]
+    # Publish diagnostics for the target file and any other open files in the same unit
+    for dk in by_file.keys():
+        if dk != key and dk not in srv.docs:
+            continue
+        let ds = by_file[dk]
+        srv.last_diags[dk] = ds
+        let duri = srv.uris.get(dk).unwrap_or(uri)
+        let items = [diag_to_lsp(d, fe.sm, srv.uris) for d in ds]
+        let params = j_obj([("uri", json_str(duri)), ("diagnostics", j_arr(items))])
+        send_notification("textDocument/publishDiagnostics", params)
+
+fn handle_hover(ref srv: Server, id_json: str, params: JVal):
+    let td = params.get("textDocument")
+    let pos = params.get("position")
+    match (td, pos):
+        case (Some(tdo), Some(po)):
+            match (tdo.get("uri"), po.get("line"), po.get("character")):
+                case (Some(JVal.Str(uri)), Some(JVal.Int(line)), Some(JVal.Int(col))):
+                    let key = path_key(uri_to_path(uri))
+                    match (srv.frontends.get(key), srv.file_ids.get(key)):
+                        case (Some(fe), Some(fid)):
+                            if fe.sm.has_file(fid):
+                                let sf = fe.sm.file(fid)
+                                let off = pos_to_offset(sf, line, col)
+                                match query_at(fe, fid, off):
+                                    case Some(hit):
+                                        if hit.hover != "":
+                                            let contents = j_obj(
+                                                [
+                                                    ("kind", "\"markdown\""),
+                                                    ("value", json_str(hit.hover))
+                                                ]
+                                            )
+                                            let res = j_obj(
+                                                [
+                                                    ("contents", contents),
+                                                    ("range", span_to_range_json(fe.sm, hit.span))
+                                                ]
+                                            )
+                                            send_response(id_json, res)
+                                            return
+                                    case None:
+                                        pass
+                        case _:
+                            pass
+                case _:
+                    pass
+        case _:
+            pass
+    send_response(id_json, "null")
+
+fn handle_definition(ref srv: Server, id_json: str, params: JVal):
+    let td = params.get("textDocument")
+    let pos = params.get("position")
+    match (td, pos):
+        case (Some(tdo), Some(po)):
+            match (tdo.get("uri"), po.get("line"), po.get("character")):
+                case (Some(JVal.Str(uri)), Some(JVal.Int(line)), Some(JVal.Int(col))):
+                    let key = path_key(uri_to_path(uri))
+                    match (srv.frontends.get(key), srv.file_ids.get(key)):
+                        case (Some(fe), Some(fid)):
+                            if fe.sm.has_file(fid):
+                                let sf = fe.sm.file(fid)
+                                let off = pos_to_offset(sf, line, col)
+                                match query_at(fe, fid, off):
+                                    case Some(hit):
+                                        match hit.def_span:
+                                            case Some(dsp):
+                                                if fe.sm.has_file(dsp.file):
+                                                    let tpath = fe.sm.file(dsp.file).path
+                                                    let tk = path_key(tpath)
+                                                    let turi = srv.uris.get(
+                                                        tk
+                                                    ).unwrap_or(path_to_uri(tpath))
+                                                    let loc = j_obj(
+                                                        [
+                                                            ("uri", json_str(turi)),
+                                                            (
+                                                                "range",
+                                                                span_to_range_json(fe.sm, dsp)
+                                                            )
+                                                        ]
+                                                    )
+                                                    send_response(id_json, loc)
+                                                    return
+                                            case None:
+                                                pass
+                                    case None:
+                                        pass
+                        case _:
+                            pass
+                case _:
+                    pass
+        case _:
+            pass
+    send_response(id_json, "null")
+
+fn handle_formatting(ref srv: Server, id_json: str, params: JVal):
+    match params.get("textDocument"):
+        case Some(tdo):
+            match tdo.get("uri"):
+                case Some(JVal.Str(uri)):
+                    let path = uri_to_path(uri)
+                    let key = path_key(path)
+                    var text = ""
+                    match srv.docs.get(key):
+                        case Some(t):
+                            text = t
+                        case None:
+                            match driver.read_source(path):
+                                case Ok(t):
+                                    text = t
+                                case Err(_):
+                                    send_response(id_json, "[]")
+                                    return
+                    let norm = text.replace("\r\n", "\n")
+                    match fmt.format(norm):
+                        case Ok(formatted):
+                            if formatted == norm:
+                                send_response(id_json, "[]")
+                                return
+                            let sf = SourceFile.new(path, norm)
+                            let (el, ec) = offset_to_pos(sf, len(sf.bytes))
+                            let rng = j_obj([("start", pos_json(0, 0)), ("end", pos_json(el, ec))])
+                            let edit = j_obj([("range", rng), ("newText", json_str(formatted))])
+                            send_response(id_json, j_arr([edit]))
+                            return
+                        case Err(_):
+                            send_response(id_json, "[]")
+                            return
+                case _:
+                    pass
+        case None:
+            pass
+    send_response(id_json, "[]")
+
+fn handle_code_action(ref srv: Server, id_json: str, params: JVal):
+    var actions: [str] = []
+    match (params.get("textDocument"), params.get("range")):
+        case (Some(tdo), Some(ro)):
+            match tdo.get("uri"):
+                case Some(JVal.Str(uri)):
+                    let key = path_key(uri_to_path(uri))
+                    match (srv.frontends.get(key), srv.file_ids.get(key), srv.last_diags.get(key)):
+                        case (Some(fe), Some(fid), Some(ds)):
+                            if fe.sm.has_file(fid):
+                                let sf = fe.sm.file(fid)
+                                var r_lo = 0
+                                var r_hi = len(sf.bytes)
+                                match (ro.get("start"), ro.get("end")):
+                                    case (Some(so), Some(eo)):
+                                        match (
+                                            so.get("line"),
+                                            so.get("character"),
+                                            eo.get("line"),
+                                            eo.get("character")
+                                        ):
+                                            case (
+                                                Some(JVal.Int(sl)),
+                                                Some(JVal.Int(sc)),
+                                                Some(JVal.Int(el)),
+                                                Some(JVal.Int(ec))
+                                            ):
+                                                r_lo = pos_to_offset(sf, sl, sc)
+                                                r_hi = pos_to_offset(sf, el, ec)
+                                            case _:
+                                                pass
+                                    case _:
+                                        pass
+                                for d in ds:
+                                    let dsp = d.span()
+                                    if dsp.file != fid:
+                                        continue
+                                    if dsp.hi < r_lo or dsp.lo > r_hi:
+                                        continue
+                                    for fx in d.fixes:
+                                        if not fe.sm.has_file(fx.span.file):
+                                            continue
+                                        let fk = path_key(fe.sm.file(fx.span.file).path)
+                                        let furi = srv.uris.get(fk).unwrap_or(uri)
+                                        let te = j_obj(
+                                            [
+                                                ("range", span_to_range_json(fe.sm, fx.span)),
+                                                ("newText", json_str(fx.replacement))
+                                            ]
+                                        )
+                                        let changes = j_obj([(furi, j_arr([te]))])
+                                        let wedit = j_obj([("changes", changes)])
+                                        let title = (
+                                            fx.msg if fx.msg != "" else "Apply suggested fix"
+                                        )
+                                        actions.push(
+                                            j_obj(
+                                                [
+                                                    ("title", json_str(title)),
+                                                    ("kind", "\"quickfix\""),
+                                                    ("edit", wedit)
+                                                ]
+                                            )
+                                        )
+                        case _:
+                            pass
+                case _:
+                    pass
+        case _:
+            pass
+    send_response(id_json, j_arr(actions))
+
+fn handle_document_symbol(ref srv: Server, id_json: str, params: JVal):
+    var syms: [str] = []
+    match params.get("textDocument"):
+        case Some(tdo):
+            match tdo.get("uri"):
+                case Some(JVal.Str(uri)):
+                    let key = path_key(uri_to_path(uri))
+                    match (srv.frontends.get(key), srv.file_ids.get(key)):
+                        case (Some(fe), Some(fid)):
+                            match fe.prog:
+                                case Some(prog):
+                                    for m in prog.modules:
+                                        if m.file != fid:
+                                            continue
+                                        for c in m.consts:
+                                            syms.push(
+                                                doc_symbol_json(
+                                                    c.name,
+                                                    14,
+                                                    c.span,
+                                                    c.span,
+                                                    fe.sm,
+                                                    []
+                                                )
+                                            )
+                                        for s in m.structs:
+                                            var ch: [str] = []
+                                            for fd in s.fields:
+                                                ch.push(
+                                                    doc_symbol_json(
+                                                        fd.name,
+                                                        8,
+                                                        fd.span,
+                                                        fd.span,
+                                                        fe.sm,
+                                                        []
+                                                    )
+                                                )
+                                            for f in m.fns:
+                                                match f.method_of:
+                                                    case Some(owner):
+                                                        if owner == s.name:
+                                                            ch.push(
+                                                                doc_symbol_json(
+                                                                    f.name,
+                                                                    6,
+                                                                    f.span,
+                                                                    f.name_span,
+                                                                    fe.sm,
+                                                                    []
+                                                                )
+                                                            )
+                                                    case None:
+                                                        pass
+                                            syms.push(
+                                                doc_symbol_json(
+                                                    s.name,
+                                                    23,
+                                                    s.span,
+                                                    s.span,
+                                                    fe.sm,
+                                                    ch
+                                                )
+                                            )
+                                        for e in m.enums:
+                                            var ch: [str] = []
+                                            for vr in e.variants:
+                                                ch.push(
+                                                    doc_symbol_json(
+                                                        vr.name,
+                                                        22,
+                                                        vr.span,
+                                                        vr.span,
+                                                        fe.sm,
+                                                        []
+                                                    )
+                                                )
+                                            for f in m.fns:
+                                                match f.method_of:
+                                                    case Some(owner):
+                                                        if owner == e.name:
+                                                            ch.push(
+                                                                doc_symbol_json(
+                                                                    f.name,
+                                                                    6,
+                                                                    f.span,
+                                                                    f.name_span,
+                                                                    fe.sm,
+                                                                    []
+                                                                )
+                                                            )
+                                                    case None:
+                                                        pass
+                                            syms.push(
+                                                doc_symbol_json(
+                                                    e.name,
+                                                    10,
+                                                    e.span,
+                                                    e.span,
+                                                    fe.sm,
+                                                    ch
+                                                )
+                                            )
+                                        for f in m.fns:
+                                            if f.method_of.is_none():
+                                                syms.push(
+                                                    doc_symbol_json(
+                                                        f.name,
+                                                        12,
+                                                        f.span,
+                                                        f.name_span,
+                                                        fe.sm,
+                                                        []
+                                                    )
+                                                )
+                                        for t in m.tests:
+                                            var lbl = (
+                                                "test \"" + t.test_name.unwrap_or(t.name) + "\""
+                                            )
+                                            match t.rule:
+                                                case Some(r):
+                                                    lbl = "rule \"" + r.name + "\""
+                                                case None:
+                                                    pass
+                                            syms.push(
+                                                doc_symbol_json(
+                                                    lbl,
+                                                    12,
+                                                    t.span,
+                                                    t.name_span,
+                                                    fe.sm,
+                                                    []
+                                                )
+                                            )
+                                case None:
+                                    pass
+                        case _:
+                            pass
+                case _:
+                    pass
+        case None:
+            pass
+    send_response(id_json, j_arr(syms))
+
+fn run() -> int:
+    var srv = new_server()
+    while true:
+        match read_lsp_message():
+            case None:
+                return 0 if srv.shutdown_req else 1
+            case Some(raw):
+                match parse_json(raw):
+                    case None:
+                        continue
+                    case Some(msg):
+                        let method = msg.get_str("method")
+                        let id_opt = msg.get("id")
+                        let params = msg.get("params").unwrap_or(JVal.Null)
+                        if method == "initialize":
+                            let caps = j_obj(
+                                [
+                                    ("textDocumentSync", "1"),
+                                    ("hoverProvider", "true"),
+                                    ("definitionProvider", "true"),
+                                    ("documentFormattingProvider", "true"),
+                                    ("codeActionProvider", "true"),
+                                    ("documentSymbolProvider", "true")
+                                ]
+                            )
+                            let sinfo = j_obj(
+                                [("name", "\"brine\""), ("version", json_str(VERSION))]
+                            )
+                            let res = j_obj([("capabilities", caps), ("serverInfo", sinfo)])
+                            match id_opt:
+                                case Some(idv):
+                                    send_response(j_id(idv), res)
+                                case None:
+                                    pass
+                        elif method == "initialized":
+                            pass
+                        elif method == "shutdown":
+                            srv.shutdown_req = true
+                            match id_opt:
+                                case Some(idv):
+                                    send_response(j_id(idv), "null")
+                                case None:
+                                    pass
+                        elif method == "exit":
+                            return 0 if srv.shutdown_req else 1
+                        elif method == "textDocument/didOpen":
+                            match params.get("textDocument"):
+                                case Some(tdo):
+                                    match (tdo.get("uri"), tdo.get("text")):
+                                        case (Some(JVal.Str(uri)), Some(JVal.Str(text))):
+                                            let key = path_key(uri_to_path(uri))
+                                            srv.docs[key] = text
+                                            analyze_and_publish(ref srv, uri)
+                                        case _:
+                                            pass
+                                case None:
+                                    pass
+                        elif method == "textDocument/didChange":
+                            match (params.get("textDocument"), params.get("contentChanges")):
+                                case (Some(tdo), Some(JVal.Arr(changes))):
+                                    match tdo.get("uri"):
+                                        case Some(JVal.Str(uri)):
+                                            if len(changes) > 0:
+                                                match changes[len(changes) - 1].get("text"):
+                                                    case Some(JVal.Str(text)):
+                                                        let key = path_key(uri_to_path(uri))
+                                                        srv.docs[key] = text
+                                                        analyze_and_publish(ref srv, uri)
+                                                    case _:
+                                                        pass
+                                        case _:
+                                            pass
+                                case _:
+                                    pass
+                        elif method == "textDocument/didSave":
+                            match params.get("textDocument"):
+                                case Some(tdo):
+                                    match tdo.get("uri"):
+                                        case Some(JVal.Str(uri)):
+                                            match params.get("text"):
+                                                case Some(JVal.Str(text)):
+                                                    let key = path_key(uri_to_path(uri))
+                                                    srv.docs[key] = text
+                                                case _:
+                                                    pass
+                                            analyze_and_publish(ref srv, uri)
+                                        case _:
+                                            pass
+                                case None:
+                                    pass
+                        elif method == "textDocument/didClose":
+                            match params.get("textDocument"):
+                                case Some(tdo):
+                                    match tdo.get("uri"):
+                                        case Some(JVal.Str(uri)):
+                                            let key = path_key(uri_to_path(uri))
+                                            if key in srv.docs:
+                                                srv.docs.remove(key)
+                                            let clear = j_obj(
+                                                [("uri", json_str(uri)), ("diagnostics", "[]")]
+                                            )
+                                            send_notification(
+                                                "textDocument/publishDiagnostics",
+                                                clear
+                                            )
+                                        case _:
+                                            pass
+                                case None:
+                                    pass
+                        elif method == "textDocument/hover":
+                            match id_opt:
+                                case Some(idv):
+                                    handle_hover(ref srv, j_id(idv), params)
+                                case None:
+                                    pass
+                        elif method == "textDocument/definition":
+                            match id_opt:
+                                case Some(idv):
+                                    handle_definition(ref srv, j_id(idv), params)
+                                case None:
+                                    pass
+                        elif method == "textDocument/formatting":
+                            match id_opt:
+                                case Some(idv):
+                                    handle_formatting(ref srv, j_id(idv), params)
+                                case None:
+                                    pass
+                        elif method == "textDocument/codeAction":
+                            match id_opt:
+                                case Some(idv):
+                                    handle_code_action(ref srv, j_id(idv), params)
+                                case None:
+                                    pass
+                        elif method == "textDocument/documentSymbol":
+                            match id_opt:
+                                case Some(idv):
+                                    handle_document_symbol(ref srv, j_id(idv), params)
+                                case None:
+                                    pass
+                        else:
+                            # Unknown request: reply with null so clients never hang
+                            match id_opt:
+                                case Some(idv):
+                                    send_response(j_id(idv), "null")
+                                case None:
+                                    pass
+    return 0

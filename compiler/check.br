@@ -306,6 +306,8 @@ fn new_checker() -> Checker:
         loops=[],
         par_stack=[],
         in_spec=false,
+        in_ensures=false,
+        in_old=false,
         no_try=0,
         unpacks=[],
         allow_gen=false,
@@ -354,6 +356,8 @@ struct Checker:
     loops: [bool]
     par_stack: [ParCx]
     in_spec: bool
+    in_ensures: bool
+    in_old: bool
     # inside a comprehension, where `?` can't return from the function
     no_try: int
     # comprehension names unpacked from a tuple: (name, hidden variable, index)
@@ -510,6 +514,7 @@ struct Checker:
                         origin=None,
                         invariants=[],
                         inv_self=-1,
+                        inv_locals=[],
                         inv_fields=[],
                         inv_all=false,
                         inv_reads=[]
@@ -557,6 +562,7 @@ struct Checker:
                         ret=Ty.Unit,
                         c_name=c_name,
                         is_extern=f.is_extern,
+                        is_export=f.is_export,
                         method_of=None,
                         has_self=false,
                         span=f.name_span
@@ -780,6 +786,9 @@ struct Checker:
                         self.check_struct_invs(ref prog.modules[mi].structs[si], sid)
                     case _:
                         pass
+
+        # ---- validate `export fn` signatures
+        self.check_exports(prog)
 
         # ---- bodies
         for mi in 0..len(prog.modules):
@@ -1487,6 +1496,176 @@ struct Checker:
                 pass
         return Some(Ok(ConstVal.Int(v)))
 
+    fn export_scalar_ok(self, t: Ty) -> bool:
+        match t:
+            case Ty.Int(k):
+                return k.bits() <= 64
+            case Ty.Float(_) | Ty.Bool:
+                return true
+            case _:
+                return false
+
+    fn export_struct_ok(self, sid: int) -> bool:
+        if sid < 0 or sid >= len(self.info.structs):
+            return false
+        let si = self.info.structs[sid]
+        if si.origin.is_some() or len(si.fields) == 0:
+            return false
+        for _, ft in si.fields:
+            if not self.export_scalar_ok(ft):
+                return false
+        return true
+
+    fn export_elem_ok(self, t: Ty) -> bool:
+        if self.export_scalar_ok(t):
+            return true
+        match t:
+            case Ty.Struct(sid):
+                return self.export_struct_ok(sid)
+            case _:
+                return false
+
+    fn export_val_ok(self, t: Ty) -> bool:
+        if t.is_error():
+            return true
+        if self.export_elem_ok(t) or t == Ty.Str:
+            return true
+        match t:
+            case Ty.Array(elem):
+                return self.export_elem_ok(elem)
+            case _:
+                return false
+
+    fn export_ret_ok(self, t: Ty) -> bool:
+        if t.is_error() or t == Ty.Unit or self.export_val_ok(t):
+            return true
+        match try_kind(self.info, t):
+            case Some(TryKind.Res(_, _, ok, err)):
+                return err == Ty.Str and (ok == Ty.Unit or self.export_val_ok(ok))
+            case _:
+                return false
+
+    fn check_export_struct_name(ref self, t: Ty, ref seen_structs: {str: int}, sp: Span):
+        var sid = -1
+        match t:
+            case Ty.Struct(id):
+                sid = id
+            case Ty.Array(Ty.Struct(id)):
+                sid = id
+            case _:
+                match try_kind(self.info, t):
+                    case Some(TryKind.Res(_, _, ok, _)):
+                        self.check_export_struct_name(ok, ref seen_structs, sp)
+                        return
+                    case _:
+                        return
+        if sid < 0 or sid >= len(self.info.structs):
+            return
+        let si = self.info.structs[sid]
+        match seen_structs.get(si.name):
+            case Some(prev):
+                if prev != sid:
+                    self.err(
+                        diag.error(
+                            "E0710",
+                            f"exported functions use two different structs named `{si.name}`"
+                        )
+                        .label(sp, "exported struct name collision")
+                        .with_help("exported structs share one flat C/Python namespace")
+                    )
+            case None:
+                seen_structs[si.name] = sid
+
+    fn check_exports(ref self, prog: Program):
+        var seen: {str: Span} = {}
+        var seen_structs: {str: int} = {}
+        for m in prog.modules:
+            for f in m.fns:
+                if not f.is_export:
+                    continue
+                if f.method_of.is_some():
+                    self.err(
+                        diag.error("E0710", f"method `{f.name}` cannot be exported")
+                        .label(f.name_span, "methods cannot be `export fn`")
+                        .with_help("export a top-level function instead")
+                    )
+                    continue
+                if f.is_extern:
+                    self.err(
+                        diag.error(
+                            "E0710",
+                            f"extern function `{f.name}` cannot be exported"
+                        ).label(f.name_span, "`extern` and `export` cannot be combined")
+                    )
+                    continue
+                if (
+                    f.name == "main"
+                    or f.name == "brine_lib_last_error"
+                    or f.name == "brine_lib_free"
+                    or f.name == "brine_lib_init"
+                    or f.name.starts_with("__brine_")
+                ):
+                    self.err(
+                        diag.error("E0710", f"exported function name `{f.name}` is reserved")
+                        .label(f.name_span, "reserved symbol name")
+                        .with_help("choose another function name")
+                    )
+                if f.name in seen:
+                    self.err(
+                        diag.error("E0710", f"duplicate exported function `{f.name}`")
+                        .label(f.name_span, "exported again here")
+                        .label(seen[f.name], "first exported here")
+                        .with_help("exported functions share one flat C/Python symbol namespace")
+                    )
+                else:
+                    seen[f.name] = f.name_span
+                if f.id < 0 or f.id >= len(self.info.fns):
+                    continue
+                let sig = self.info.fns[f.id]
+                for i, p in enumerate(sig.params):
+                    let psp = f.params[i].span if i < len(f.params) else f.name_span
+                    if p.by_ref:
+                        self.err(
+                            diag.error(
+                                "E0710",
+                                f"exported function `{f.name}` cannot take `ref` parameter `{p.name}`"
+                            )
+                            .label(
+                                psp,
+                                "`ref` parameters are not allowed across the library boundary"
+                            )
+                            .with_help("take the parameter by value and return the new result")
+                        )
+                    elif not self.export_val_ok(p.ty):
+                        self.err(
+                            diag.error(
+                                "E0710",
+                                f"parameter `{p.name}` of exported function `{f.name}` has unsupported type "
+                                + self.tn(p.ty)
+                            )
+                            .label(psp, "not supported in `export fn`")
+                            .with_help(
+                                "use `int`, `float`, `f32`, `bool`, `str`, fixed-width integers (up to 64-bit), flat structs of scalar fields, or flat arrays (`[int]`, `[float]`, `[Struct]`, ...)"
+                            )
+                        )
+                    else:
+                        self.check_export_struct_name(p.ty, ref seen_structs, psp)
+                if not self.export_ret_ok(sig.ret):
+                    self.err(
+                        diag.error(
+                            "E0710",
+                            f"exported function `{f.name}` has unsupported return type " + self.tn(
+                                sig.ret
+                            )
+                        )
+                        .label(f.name_span, "not supported in `export fn`")
+                        .with_help(
+                            "return a scalar, `str`, a flat struct, a flat array `[T]`, `()`, or `Result[T, str]`"
+                        )
+                    )
+                else:
+                    self.check_export_struct_name(sig.ret, ref seen_structs, f.name_span)
+
     # ============================================================ functions
     fn check_struct_invs(ref self, ref s: StructDecl, sid: int):
         self.locals = []
@@ -1501,6 +1680,7 @@ struct Checker:
         self.in_spec = false
         self.info.structs[sid].invariants = s.invariants
         self.info.structs[sid].inv_self = id
+        self.info.structs[sid].inv_locals = self.locals
         var fields: [str] = []
         var all = false
         for e in s.invariants:
@@ -1536,13 +1716,24 @@ struct Checker:
         for ri in 0..len(f.requires):
             self.check_expr(ref f.requires[ri], Some(Ty.Bool))
             self.expect_ty(Ty.Bool, f.requires[ri])
+        for di in 0..len(f.decreases):
+            let dt = self.check_expr(ref f.decreases[di], Some(int_ty()))
+            if not dt.is_error() and not dt.is_int():
+                self.err(
+                    diag.error(
+                        "E0301",
+                        "`decreases` measure must be an integer, found " + self.tn(dt)
+                    ).label(f.decreases[di].span, "not an integer")
+                )
         self.scopes.push([])
         if ret != Ty.Unit:
             let id = self.declare("result", f.name_span, ret, LocalKind.Result)
             f.result_local = Some(id)
+        self.in_ensures = true
         for ri in 0..len(f.ensures):
             self.check_expr(ref f.ensures[ri], Some(Ty.Bool))
             self.expect_ty(Ty.Bool, f.ensures[ri])
+        self.in_ensures = false
         self.scopes.pop()
         self.in_spec = false
         # `mut x: T` parameters: the body works on a local copy named `x`, while the
@@ -1611,6 +1802,27 @@ struct Checker:
 
     fn cur_level(self) -> int:
         return len(self.par_stack)
+
+    # Quantifier bound variable: allowed to reuse a name across sibling
+    # quantifiers, while still rejecting shadowing an active outer variable.
+    fn declare_quant(ref self, name: str, span: Span, ty: Ty, kind: LocalKind) -> int:
+        if name != "_":
+            match self.lookup_local(name):
+                case Some(prev):
+                    self.err(
+                        diag.error("E0207", f"`{name}` is already defined in this scope")
+                        .label(span, "defined again here")
+                        .label(self.locals[prev].span, "already in scope here")
+                        .with_help("pick a different quantifier variable name")
+                    )
+                case None:
+                    pass
+        let id = len(self.locals)
+        self.locals.push(
+            LocalInfo(name=name, ty=ty, kind=kind, par_level=self.cur_level(), span=span)
+        )
+        self.scopes[len(self.scopes) - 1].push((name, id))
+        return id
 
     fn declare(ref self, name: str, span: Span, ty: Ty, kind: LocalKind) -> int:
         if name == "_":
@@ -2289,20 +2501,30 @@ struct Checker:
                     case None:
                         pass
                 s.kind = StmtKind.If(bs, els2)
-            case StmtKind.While(cond, invariants, body):
+            case StmtKind.While(cond, invariants, decreases, body):
                 var cond2 = cond
                 var invs = invariants
+                var decs = decreases
                 var body2 = body
                 self.check_cond(ref cond2)
                 self.in_spec = true
                 for i in 0..len(invs):
                     self.check_expr(ref invs[i], Some(Ty.Bool))
                     self.expect_ty(Ty.Bool, invs[i])
+                for i in 0..len(decs):
+                    let dt = self.check_expr(ref decs[i], Some(int_ty()))
+                    if not dt.is_error() and not dt.is_int():
+                        self.err(
+                            diag.error(
+                                "E0301",
+                                "`decreases` measure must be an integer, found " + self.tn(dt)
+                            ).label(decs[i].span, "not an integer")
+                        )
                 self.in_spec = false
                 self.loops.push(false)
                 self.check_block(ref body2)
                 self.loops.pop()
-                s.kind = StmtKind.While(cond2, invs, body2)
+                s.kind = StmtKind.While(cond2, invs, decs, body2)
             case StmtKind.For(var_name, var_span, ty, iter, invariants, body, is_par):
                 var iter2 = iter
                 var invs = invariants
@@ -4903,6 +5125,32 @@ struct Checker:
                 if et == Ty.Unit:
                     return Ty.Error
                 return Ty.Array(et)
+            case ExprKind.Quant(is_forall, name, name_span, iter, body):
+                var iter2 = iter
+                var body2 = body
+                let elem = self.check_iter(ref iter2, None)
+                if not iter2.ty.is_error():
+                    match iter2.ty:
+                        case Ty.Range | Ty.Array(_):
+                            pass
+                        case _:
+                            self.err(
+                                diag.error(
+                                    "E0301",
+                                    "`forall`/`exists` domain must be a range or array, found "
+                                    + self.tn(iter2.ty)
+                                ).label(iter2.span, "expected a range `lo..hi` or array")
+                            )
+                self.scopes.push([])
+                let id = self.declare_quant(name, name_span, elem, LocalKind.Let)
+                e.local = id
+                self.no_try += 1
+                self.check_expr(ref body2, Some(Ty.Bool))
+                self.expect_ty(Ty.Bool, body2)
+                self.no_try -= 1
+                self.scopes.pop()
+                e.kind = ExprKind.Quant(is_forall, name, name_span, iter2, body2)
+                return Ty.Bool
             case ExprKind.Tuple(elems):
                 if len(elems) == 0:
                     return Ty.Unit
@@ -5158,6 +5406,14 @@ struct Checker:
         let span = e.span
         match self.lookup_local(name):
             case Some(id):
+                if self.in_old and self.locals[id].kind == LocalKind.Result:
+                    self.err(
+                        diag.error("E0606", "cannot use `result` inside `old(...)`")
+                        .label(e.span, "`result` doesn't exist at function entry")
+                        .with_help(
+                            "`old(...)` refers to parameter values when the function started"
+                        )
+                    )
                 e.res = Res.Local(id)
                 self.use_local(id)
                 return self.locals[id].ty
@@ -5566,6 +5822,17 @@ struct Checker:
             case CompKind.Map:
                 return Ty.Map(kt, bt)
 
+    fn spec_fn_ok(self, id: int) -> bool:
+        if id < 0 or id >= len(self.info.fns):
+            return false
+        let sig = self.info.fns[id]
+        if sig.is_extern or sig.ret == Ty.Unit:
+            return false
+        for p in sig.params:
+            if p.by_ref:
+                return false
+        return true
+
     fn spec_err(ref self, span: Span):
         # report only the outermost offending expression
         for d in self.diags:
@@ -5577,7 +5844,7 @@ struct Checker:
             diag.error("E0606", "this is not allowed in a specification")
             .label(span, "not allowed here")
             .note(
-                "`requires`, `ensures`, `invariant` and `prove` may use arithmetic, comparisons, `and`/`or`/`not`, `len`, `abs`, `min`, `max`, `Option`/`Result` checks (`is_ok`, `is_err`, `is_some`, `is_none`, `unwrap`), fields, indexing, and `result`"
+                "`requires`, `ensures`, `invariant` and `prove` may use arithmetic, comparisons, `and`/`or`/`not`, `forall`/`exists`, `old`, `len`, `abs`, `min`, `max`, `sqrt`, float predicates (`is_nan`, `is_inf`, `is_finite`), pure functions, `Option`/`Result` checks (`is_ok`, `is_err`, `is_some`, `is_none`, `unwrap`), fields, indexing, and `result`"
             )
             .with_help(
                 "state it with those, or compute the value in the body and `assert` the fact there (the prover then knows it)"
@@ -5866,6 +6133,33 @@ struct Checker:
                 return Ty.Error
             case None:
                 pass
+        if name == "old" and (self.in_spec or self.item(name).is_none()):
+            if not self.in_ensures:
+                self.err(
+                    diag.error("E0606", "`old(...)` is only allowed in `ensures` clauses")
+                    .label(span, "not inside `ensures`")
+                    .with_help(
+                        "use `old(x)` in an `ensures` postcondition to refer to `x` at function entry"
+                    )
+                )
+                self.check_all(ref args)
+                return Ty.Error
+            if self.in_old:
+                self.err(
+                    diag.error(
+                        "E0606",
+                        "`old(...)` cannot be nested inside `old(...)`"
+                    ).label(span, "nested `old(...)`")
+                )
+                self.check_all(ref args)
+                return Ty.Error
+            res = CallRes.Builtin(Builtin.Old)
+            if not self.nargs("old", ref args, 1, span):
+                return Ty.Error
+            self.in_old = true
+            let ot = self.check_expr(ref args[0].expr, None)
+            self.in_old = false
+            return ot
         # `T(x)` in generic code converts to what `T` stands for, like `int(x)`
         var conv = prim_type(name)
         if name in self.tenv:
@@ -5876,7 +6170,7 @@ struct Checker:
             case Some(Item.Fn(id)):
                 callee.res = Res.Fn(id)
                 res = CallRes.Fn(id)
-                if self.in_spec:
+                if self.in_spec and not self.spec_fn_ok(id):
                     self.spec_err(span)
                 let sig = self.info.fns[id]
                 return self.check_args(id, sig, ref args, span, 0)
@@ -7026,7 +7320,7 @@ struct Checker:
                 break
         var spec_ok = false
         match b:
-            case Builtin.Len | Builtin.Abs | Builtin.Min | Builtin.Max:
+            case Builtin.Len | Builtin.Abs | Builtin.Min | Builtin.Max | Builtin.Sqrt:
                 spec_ok = true
             case _:
                 pass
@@ -7375,7 +7669,7 @@ struct Checker:
                             match self.items[m].get(name):
                                 case Some(Item.Fn(id)):
                                     res = CallRes.Fn(id)
-                                    if self.in_spec:
+                                    if self.in_spec and not self.spec_fn_ok(id):
                                         self.spec_err(span)
                                     let sig = self.info.fns[id]
                                     return self.check_args(id, sig, ref args, span, 0)
@@ -7594,7 +7888,7 @@ struct Checker:
                                 ).label(span, f"e.g. `x.{name}(...)`")
                             )
                             return sig.ret
-                        if self.in_spec:
+                        if self.in_spec and not self.spec_fn_ok(id):
                             self.spec_err(span)
                         res = CallRes.Fn(id)
                         return self.check_args(id, sig, ref args, span, 0)
@@ -7684,7 +7978,25 @@ struct Checker:
                                 )
                             )
                             return sig.ret
-                        if self.in_spec:
+                        let spec_ok = (
+                            self.spec_fn_ok(id)
+                            or (
+                                try_kind(self.info, rt).is_some()
+                                and name in [
+                                    "is_some",
+                                    "is_none",
+                                    "is_ok",
+                                    "is_err",
+                                    "unwrap",
+                                    "unwrap_or",
+                                    "unwrap_err",
+                                    "ok",
+                                    "err",
+                                    "ok_or"
+                                ]
+                            )
+                        )
+                        if self.in_spec and not spec_ok:
                             self.spec_err(span)
                         if sig.params[0].by_ref:
                             self.check_mutation_target(recv, f"call `ref self` method `{name}` on")
@@ -8365,13 +8677,14 @@ struct Checker:
     ) -> Ty:
         var found: Option[NumM] = None
         for n, m in num_methods():
-            if n == name and (m == NumM.ToBits) == rt.is_float():
+            if n == name and m.is_float_only() == rt.is_float():
                 found = Some(m)
                 break
         let tn = self.tn(rt)
         match found:
             case Some(m):
-                if self.in_spec:
+                let spec_ok = m == NumM.IsNan or m == NumM.IsInf or m == NumM.IsFinite
+                if self.in_spec and not spec_ok:
                     self.spec_err(span)
                 res = CallRes.Builtin(Builtin.Num(m))
                 match m:
@@ -8392,6 +8705,9 @@ struct Checker:
                         if rt == Ty.Float(FloatTy.F32):
                             return Ty.Int(IntTy.U32)
                         return Ty.Int(IntTy.U64)
+                    case NumM.IsNan | NumM.IsInf | NumM.IsFinite:
+                        self.typed_args(name, ref args, [], span)
+                        return Ty.Bool
                     case NumM.ToLeBytes | NumM.ToBeBytes:
                         self.typed_args(name, ref args, [], span)
                         return Ty.Array(Ty.Int(IntTy.U8))
@@ -8399,7 +8715,7 @@ struct Checker:
                 pass
         var names: [str] = []
         for n, m in num_methods():
-            if (m == NumM.ToBits) == rt.is_float():
+            if m.is_float_only() == rt.is_float():
                 names.push(n)
         var d = diag.error(
             "E0206",
@@ -8736,6 +9052,14 @@ struct Checker:
             if len(f.tparams) == 0 and owner.is_none():
                 fns.push(f)
                 continue
+            if f.is_export:
+                self.err(
+                    diag.error("E0710", f"exported function `{f.name}` cannot be generic")
+                    .label(f.name_span, "generic `export fn`")
+                    .with_help(
+                        "export a concrete wrapper function (for example with `int`, `float`, or `[float]`)"
+                    )
+                )
             let gid = len(self.gfns)
             # a method's own type parameters follow its type's: `fn Box[T].map[U]` has [T, U]
             var tparams: [str] = []
@@ -8939,6 +9263,7 @@ struct Checker:
                     origin=origin,
                     invariants=[],
                     inv_self=-1,
+                    inv_locals=[],
                     inv_fields=[],
                     inv_all=false,
                     inv_reads=[]
@@ -9033,6 +9358,7 @@ struct Checker:
                 ret=Ty.Unit,
                 c_name=c_name,
                 is_extern=false,
+                is_export=false,
                 method_of=method_of,
                 has_self=false,
                 span=decl.name_span
@@ -9106,9 +9432,11 @@ struct Checker:
             ret=None,
             requires=[],
             ensures=[],
+            decreases=[],
             body=Block(stmts=[m], span=sp),
             span=sp,
             is_extern=false,
+            is_export=false,
             method_of=Some(en.name),
             tparams=[],
             test_name=None,
@@ -9129,6 +9457,7 @@ struct Checker:
                 ret=ret,
                 c_name=f"{mm}__{en.name}__from_int",
                 is_extern=false,
+                is_export=false,
                 method_of=Some(t),
                 has_self=false,
                 span=sp
@@ -9603,9 +9932,33 @@ struct Checker:
         exp: Option[Ty],
         first: int
     ) -> Option[int]:
-        if self.in_spec:
-            self.spec_err(span)
         let g = self.gfns[gid]
+        let pure_gen = (
+            not g.decl.is_extern
+            and g.decl.ret.is_some()
+            and all(not p.by_ref for p in g.decl.params)
+        )
+        let spec_ok = (
+            pure_gen or (
+                first == 1
+                and g.owner.is_some()
+                and self.info.module_names[g.module] == PRELUDE
+                and g.decl.name in [
+                    "is_some",
+                    "is_none",
+                    "is_ok",
+                    "is_err",
+                    "unwrap",
+                    "unwrap_or",
+                    "unwrap_err",
+                    "ok",
+                    "err",
+                    "ok_or"
+                ]
+            )
+        )
+        if self.in_spec and not spec_ok:
+            self.spec_err(span)
         let tparams = g.tparams
         let name = g.decl.name
         let params = [p.ty for p in g.decl.params]
@@ -10472,7 +10825,7 @@ fn stmt_terminates(s: Stmt) -> bool:
         # `match` is always exhaustive
         case StmtKind.Match(_, cases):
             return all(block_terminates(c.body) for c in cases)
-        case StmtKind.While(cond, _, body):
+        case StmtKind.While(cond, _, _, body):
             match cond.kind:
                 case ExprKind.Bool(true):
                     return not block_has_break(body)
@@ -10510,7 +10863,7 @@ fn stmt_diverges(s: Stmt) -> bool:
                     return false
         case StmtKind.Match(_, cases):
             return len(cases) > 0 and all(block_diverges(c.body) for c in cases)
-        case StmtKind.While(cond, _, body):
+        case StmtKind.While(cond, _, _, body):
             match cond.kind:
                 case ExprKind.Bool(true):
                     return not block_has_break(body)

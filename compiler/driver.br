@@ -14,6 +14,7 @@ import verify
 import lower
 import ir
 import ir_c
+import libgen
 import irverify
 import x64
 import a64
@@ -128,9 +129,33 @@ struct Source:
     rev: Option[str]
     extra: {str: str}
     also: [[str]]
+    # normalized absolute path -> unsaved editor text (used by `brine lsp`)
+    overrides: {str: str}
 
 fn on_disk() -> Source:
-    return Source(rev=None, extra={}, also=[])
+    return Source(rev=None, extra={}, also=[], overrides={})
+
+fn path_key(p: str) -> str:
+    var s = p
+    match os.abs_path(p):
+        case Ok(a):
+            s = a
+        case Err(_):
+            pass
+    s = s.replace("\\", "/")
+    if os.name() == "windows":
+        s = s.lower()
+    return s
+
+fn read_at_src(path: str, at: Source) -> Result[str, str]:
+    if len(at.overrides) > 0:
+        let k = path_key(path)
+        match at.overrides.get(k):
+            case Some(t):
+                return Ok(t.replace("\r\n", "\n"))
+            case None:
+                pass
+    return read_at(path, at.rev)
 
 fn read_at(path: str, rev: Option[str]) -> Result[str, str]:
     match rev:
@@ -345,7 +370,7 @@ fn load_from(entry: str, at: Source, ref sm: SourceMap, ref diags: [Diag]) -> Op
     # RULES.br, and its vocabulary in rules/ (also when other modules import it)
     let rdir = rules_at(entry).dir
     var text = ""
-    match read_at(entry, at.rev):
+    match read_at_src(entry, at):
         case Ok(t):
             text = t
         case Err(e):
@@ -370,7 +395,7 @@ fn load_from(entry: str, at: Source, ref sm: SourceMap, ref diags: [Diag]) -> Op
     dirs.push(Some([]))
     if rdir != "":
         let rp = project.join(rdir, rules.FILE)
-        match read_at(rp, at.rev):
+        match read_at_src(rp, at):
             case Ok(rt):
                 let rf = sm.add(display_path(rp), rt)
                 let (rm, rd) = parse_module(rt, rf, rules.MODULE)
@@ -419,14 +444,14 @@ fn load_from(entry: str, at: Source, ref sm: SourceMap, ref diags: [Diag]) -> Op
                         pass
                 let base = rdir if vocab else root
                 var p = module_file(base, path)
-                var got = read_at(p, at.rev)
+                var got = read_at_src(p, at)
                 if got.is_err() and len(q) > 0:
                     # from the main file's directory first, so that what
                     # compiled before means the same; then from here
                     path = q
                     name = module_name(q)
                     let p2 = module_file(root, q)
-                    match read_at(p2, at.rev):
+                    match read_at_src(p2, at):
                         case Ok(s2):
                             p = p2
                             got = Ok(s2)
@@ -474,7 +499,7 @@ fn load_from(entry: str, at: Source, ref sm: SourceMap, ref diags: [Diag]) -> Op
                     let key = file_key(p)
                     if key in by_file:
                         continue
-                    match read_at(p, at.rev):
+                    match read_at_src(p, at):
                         case Ok(src):
                             by_name[name] = first_new + len(found)
                             by_file[key] = first_new + len(found)
@@ -768,6 +793,8 @@ enum Platform:
     Wasm
     # a folder with a web page that runs the program in a browser
     Web
+    # a native shared library (.dll / .so / .dylib) with C header and Python bindings
+    Lib
 
     fn name(self) -> str:
         match self:
@@ -777,9 +804,11 @@ enum Platform:
                 return "wasm"
             case Platform.Web:
                 return "web"
+            case Platform.Lib:
+                return "lib"
 
     fn is_wasm(self) -> bool:
-        return self != Platform.Host
+        return self == Platform.Wasm or self == Platform.Web
 
 fn parse_platform(s: str) -> Option[Platform]:
     if s == "host" or s == "native":
@@ -788,6 +817,8 @@ fn parse_platform(s: str) -> Option[Platform]:
         return Some(Platform.Wasm)
     if s == "web":
         return Some(Platform.Web)
+    if s == "lib" or s == "shared" or s == "cdylib":
+        return Some(Platform.Lib)
     return None
 
 # Does `cmd` start and exit successfully?
@@ -897,6 +928,13 @@ fn exe_name(stem: str) -> str:
     return stem
 
 # The file (or, for the web, folder) a build writes.
+fn lib_ext() -> str:
+    if project.is_windows():
+        return ".dll"
+    if os.name() == "macos":
+        return ".dylib"
+    return ".so"
+
 fn out_file(stem: str, plat: Platform) -> str:
     match plat:
         case Platform.Host:
@@ -905,6 +943,23 @@ fn out_file(stem: str, plat: Platform) -> str:
             return stem + ".wasm"
         case Platform.Web:
             return stem + "-web"
+        case Platform.Lib:
+            if project.is_windows():
+                return stem + ".dll"
+            return "lib" + stem + lib_ext()
+
+# Stem path (directory + module name) for `.h` and `.py` bindings next to a shared library.
+fn lib_binding_base(lib_path: str) -> (str, str):
+    let n = project.file_name(lib_path).unwrap_or("")
+    let dir_prefix = lib_path[:len(lib_path) - len(n)]
+    var stem = file_stem(lib_path)
+    if (
+        (lib_path.ends_with(".so") or lib_path.ends_with(".dylib"))
+        and stem.starts_with("lib")
+        and len(stem) > 3
+    ):
+        stem = stem[3:]
+    return (dir_prefix + stem, stem)
 
 fn link_libs() -> [str]:
     if project.is_windows():
@@ -1264,6 +1319,10 @@ fn compile_levels(
                 cc = x
             case None:
                 return Err(no_cc_diag())
+        if plat == Platform.Lib:
+            flags.push("-DBRINE_LIB")
+            if not project.is_windows():
+                flags.push("-fPIC")
     make_dirs(dir)?
     flags.extend(profile.cflags())
     # the web build is a folder; the module in it is the linker's output
@@ -1374,8 +1433,24 @@ fn compile_levels(
     let tmp = tmp_beside(out_exe)
     let before = file_hash(out_exe) if file_exists(out_exe) else ""
     var link = [cc]
+    var lib_def = ""
     if plat.is_wasm():
         link.push(flags[0])
+    elif plat == Platform.Lib:
+        let lib_name = project.file_name(out_exe).unwrap_or(out_exe)
+        link.push("-shared")
+        if project.is_windows():
+            if "clang" not in cc:
+                link.push("-static-libgcc")
+            # PE export table Name defaults to `-o`'s basename (the staged `.pid.*`
+            # filename) unless overridden via a module-definition file.
+            lib_def = f"{dir}/lib_{os.pid()}.def"
+            write_or_diag(lib_def, f"LIBRARY \"{lib_name}\"\n")?
+            link.push(lib_def)
+        elif os.name() == "macos":
+            link.push(f"-Wl,-install_name,@rpath/{lib_name}")
+        else:
+            link.push(f"-Wl,-soname,{lib_name}")
     link.extend(objs)
     link.extend([rt_obj, "-o", tmp])
     link.extend(libs)
@@ -1396,6 +1471,10 @@ fn compile_levels(
         if failed == "" or tries == 5 or unreadable_input(failed, inputs) == "":
             break
         os.sleep(0.05 * float(tries))
+    if lib_def != "":
+        match os.remove_file(lib_def):
+            case _:
+                pass
     if failed != "":
         match os.remove_file(tmp):
             case _:
@@ -1854,12 +1933,14 @@ fn lowered(
     plat: Platform,
     native: bool
 ) -> lower.Lowered:
+    let is_lib = plat == Platform.Lib
     return lower.lower(
         fe.prog.unwrap(),
         fe.info.unwrap(),
         fe.sm,
         lower.Options(
             tests=tests,
+            lib=is_lib,
             debug=profile == Profile.Debug,
             gpu=not plat.is_wasm(),
             fast=profile == Profile.Release,
@@ -1901,11 +1982,36 @@ fn native_host() -> bool:
 # gets its own, even when it picks the default backend, so it can't replace a
 # default build's executable while that one runs.
 fn out_name(profile: Profile, plat: Platform) -> str:
-    if plat.is_wasm():
+    if plat != Platform.Host:
         return profile.name() + "-" + plat.name()
     if getenv("BRINE_BACKEND").is_none():
         return profile.name()
     return profile.name() + ("-native" if use_native(profile) else "-c")
+
+fn covered_rules(fe: Frontend) -> [str]:
+    match fe.rules:
+        case Some(r):
+            return r.covered
+        case None:
+            return []
+
+fn has_exports(fe: Frontend) -> bool:
+    match (fe.prog, fe.info):
+        case (Some(prog), Some(info)):
+            return len(libgen.collect(prog, info, covered_rules(fe))) > 0
+        case _:
+            return false
+
+fn emit_lib_bindings(fe: Frontend, out_lib: str) -> Result[(str, str), Diag]:
+    let info = fe.info.unwrap()
+    let items = libgen.collect(fe.prog.unwrap(), info, covered_rules(fe))
+    let (base, name) = lib_binding_base(out_lib)
+    let shared_name = project.file_name(out_lib).unwrap_or(out_lib)
+    let h_path = base + ".h"
+    let py_path = base + ".py"
+    write_or_diag(h_path, libgen.emit_header(name, items, info, fe.sm))?
+    write_or_diag(py_path, libgen.emit_python(name, shared_name, items, info, fe.sm))?
+    return Ok((h_path, py_path))
 
 # The program as a native object; a debug build's carries DWARF for `src`.
 fn native_obj(m: ir.Module, profile: Profile, win: bool, arm: bool, src: str) -> ObjFile:
@@ -1919,10 +2025,16 @@ fn native_obj(m: ir.Module, profile: Profile, win: bool, arm: bool, src: str) ->
 
 fn gen_code(fe: Frontend, profile: Profile, tests: bool, plat: Platform) -> Code:
     var t = clock()
-    let native = use_native(profile) and not plat.is_wasm()
+    let native = use_native(profile) and not plat.is_wasm() and plat != Platform.Lib
     let l = lowered(fe, tests, profile, plat, native)
     t = phase_time(t, "lower")
     verify_ir(l.m)
+    if plat == Platform.Lib:
+        let info = fe.info.unwrap()
+        let items = libgen.collect(fe.prog.unwrap(), info, covered_rules(fe))
+        let unit = ir_c.emit_c(l) + libgen.emit_wrappers_c(items, info, fe.sm)
+        phase_time(t, "emit C")
+        return Code.C([unit], [])
     if native:
         let win = os.name() == "windows"
         let arm = os.arch() == "aarch64"
@@ -1957,7 +2069,12 @@ fn gen_ir(fe: Frontend, profile: Profile, tests: bool, plat: Platform, opt: bool
 
 # The program as one C file (`brine emit-c`).
 fn gen_c(fe: Frontend, profile: Profile, tests: bool, plat: Platform) -> str:
-    return ir_c.emit_c(lowered(fe, tests, profile, plat, false))
+    let l = lowered(fe, tests, profile, plat, false)
+    if plat == Platform.Lib:
+        let info = fe.info.unwrap()
+        let items = libgen.collect(fe.prog.unwrap(), info, covered_rules(fe))
+        return ir_c.emit_c(l) + libgen.emit_wrappers_c(items, info, fe.sm)
+    return ir_c.emit_c(l)
 
 # The command that runs a WebAssembly build: BRINE_WASM_RUNNER (say
 # `wasmtime run --dir=.`) or Node.js with the runner script, which is written
