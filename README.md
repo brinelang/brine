@@ -272,6 +272,21 @@ brine run world.br --ranks 4
 The compiler checks that every rank makes the same `world` calls in the same
 order, so a program can't hang waiting for a message that never comes.
 
+### Verified native libraries for Python & C
+
+Write your critical core once in brine, prove it with `RULES.br`, and drop it
+straight into Python or C:
+
+```sh
+brine build --lib --release examples/verified_core/core.br -o out/core
+```
+
+That emits a native shared library (`.dll`/`.so`/`.dylib`), a C11 header
+(`core.h`), and a zero-dependency typed Python 3 module (`core.py`) with
+automatic FFI boundary enforcement of every `struct invariant` and `requires`
+clause, zero-copy `BrineArray` / `memoryview` / `__array_interface__` buffers,
+and thread-local panic isolation. See [examples/verified_core](examples/verified_core/README.md).
+
 ### WebAssembly and the browser
 
 ```sh
@@ -288,12 +303,13 @@ WebAssembly builds need [wasi-sdk](https://github.com/WebAssembly/wasi-sdk/relea
 |---|---|
 | `brine new <name>` | create a project (`brine init` in an existing folder) |
 | `brine run` | build and run (`--release`, `--threads N`, `--ranks N`, `--target wasm`) |
-| `brine build` | build a binary (`--release`, `--debug`, `-o`, `--target wasm\|web`) |
+| `brine build` | build a binary or shared library (`--release`, `--debug`, `--lib`, `-o`, `--target wasm\|web\|lib`) |
 | `brine check` | type-check and prove without building (`--report`, `--proven`) |
 | `brine test` | run the `test "...":` blocks |
 | `brine rules` | rule status (`approve`, `--explain`, `--receipt`) |
 | `brine spec-diff` | which contracts got weaker since a git revision (`--base main`) |
 | `brine fmt` | format code (`--check`) |
+| `brine lsp` | zero-dependency Language Server Protocol server over stdio JSON-RPC |
 | `brine explain E0601` | explain an error code |
 | `brine guide` | the whole language on one page |
 
@@ -315,7 +331,8 @@ needed. Anywhere else, it builds through C.
 ## Learn more
 
 - [docs/QUICKREF.md](docs/QUICKREF.md): the whole language on one page (also `brine guide`)
-- [examples/](examples/): [parallel.br](examples/parallel.br),
+- [examples/](examples/): [verified_core/](examples/verified_core/README.md)
+  (verified shared library called from Python/C), [parallel.br](examples/parallel.br),
   [contracts.br](examples/contracts.br), [world.br](examples/world.br),
   [shapes/](examples/shapes/), [find_signal.br](examples/find_signal.br)
   (proofs and the GPU together)
