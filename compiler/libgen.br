@@ -411,28 +411,29 @@ fn emit_wrappers_c(items: [ExportItem], info: ProgramInfo, sm: SourceMap) -> str
                     o += f"    brine_arr {vn};\n"
                 case _:
                     pass
-        # Output/error locals for `__brine_exp_call_<name>`
+        # Output/error locals for `__brine_exp_call_<name>` (pointer outputs use
+        # 8-byte `brine_pslot` because lowered IR writes via `BR_STP` on wasm32)
         match item.ok_ty:
             case Ty.Unit:
                 pass
-            case Ty.Str:
-                o += "    brine_str *br_ok = NULL;\n"
-            case Ty.Array(_):
-                o += "    brine_arr *br_ok = NULL;\n"
+            case Ty.Str | Ty.Array(_):
+                o += "    brine_pslot br_ok_slot = 0;\n"
             case Ty.Struct(sid):
                 let sn = info.structs[sid].name
                 o += f"    {sn} br_ok = \{0\};\n"
             case _:
                 o += f"    {c_scalar(item.ok_ty)} br_ok = 0;\n"
         if item.is_res:
-            o += "    brine_str *br_err = NULL;\n"
-        # Panic guard (`setjmp`)
+            o += "    brine_pslot br_err_slot = 0;\n"
+        # Panic guard (`setjmp` on native targets; wasm32-wasip1 has no setjmp)
+        o += "#ifndef __wasm__\n"
         o += "    if (setjmp(brine_lib_jmp) != 0) {\n"
         o += "        brine_lib_armed = 0;\n"
         for vn in managed_strs:
             o += f"        if ({vn}) brine_str_release({vn});\n"
         o += "        return 3;\n"
         o += "    }\n"
+        o += "#endif\n"
         o += "    brine_lib_armed = 1;\n"
         # Marshal input strings, zero-copy array views, and enforce struct invariants
         var call_args: [str] = []
@@ -512,10 +513,15 @@ fn emit_wrappers_c(items: [ExportItem], info: ProgramInfo, sm: SourceMap) -> str
             o += "    }\n"
         # Call into lowered export dispatcher
         var disp_args = call_args
-        if item.ok_ty != Ty.Unit:
-            disp_args.push("(void *)&br_ok")
+        match item.ok_ty:
+            case Ty.Unit:
+                pass
+            case Ty.Str | Ty.Array(_):
+                disp_args.push("(void *)&br_ok_slot")
+            case _:
+                disp_args.push("(void *)&br_ok")
         if item.is_res:
-            disp_args.push("(void *)&br_err")
+            disp_args.push("(void *)&br_err_slot")
         let dlist = ", ".join(disp_args)
         o += f"    int32_t br_st = __brine_exp_call_{name}({dlist});\n"
         # Release input string handles immediately
@@ -527,21 +533,101 @@ fn emit_wrappers_c(items: [ExportItem], info: ProgramInfo, sm: SourceMap) -> str
             case Ty.Unit:
                 pass
             case Ty.Str:
-                o += "        br_st = brine_lib_str_out(br_ok, out_ptr, out_len);\n"
+                o += "        br_st = brine_lib_str_out((brine_str *)BR_LDP(&br_ok_slot), out_ptr, out_len);\n"
             case Ty.Array(elem):
                 let esz = c_elem_size_expr(elem, info)
-                o += f"        br_st = brine_lib_arr_out(br_ok, {esz}, (void **)out_ptr, out_len);\n"
+                o += f"        br_st = brine_lib_arr_out((brine_arr *)BR_LDP(&br_ok_slot), {esz}, (void **)out_ptr, out_len);\n"
             case _:
                 o += "        *out_val = br_ok;\n"
         if item.is_res:
             o += "    } else if (br_st == 1) {\n"
+            o += "        brine_str *br_err = (brine_str *)BR_LDP(&br_err_slot);\n"
             o += "        brine_lib_set_err_n(br_err->data, br_err->len);\n"
             o += "        brine_str_release(br_err);\n"
         o += "    }\n"
         o += "    brine_lib_armed = 0;\n"
         o += "    return br_st;\n"
         o += "}\n\n"
+        # Pointer-ABI trampoline for struct-by-value parameters so `bun:ffi` and
+        # WASM hosts pass flat structs uniformly by pointer across all ABIs.
+        if has_struct_param(item):
+            o += emit_ptr_trampoline_c(item, info)
     return o
+
+fn has_struct_param(item: ExportItem) -> bool:
+    for p in item.sig.params:
+        match p.ty:
+            case Ty.Struct(_):
+                return true
+            case _:
+                pass
+    return false
+
+fn emit_ptr_trampoline_c(item: ExportItem, info: ProgramInfo) -> str:
+    let name = item.f.name
+    var ps: [str] = []
+    var call: [str] = []
+    var checks: [str] = []
+    for p in item.sig.params:
+        match p.ty:
+            case Ty.Str:
+                ps.push(f"const char *{p.name}_ptr")
+                ps.push(f"int64_t {p.name}_len")
+                call.push(f"{p.name}_ptr")
+                call.push(f"{p.name}_len")
+            case Ty.Array(elem):
+                ps.push(f"const {c_elem_ty(elem, info)} *{p.name}_ptr")
+                ps.push(f"int64_t {p.name}_len")
+                call.push(f"{p.name}_ptr")
+                call.push(f"{p.name}_len")
+            case Ty.Struct(sid):
+                let sn = info.structs[sid].name
+                ps.push(f"const {sn} *{p.name}_ptr")
+                checks.push(
+                    f"    if (!{p.name}_ptr) \{ brine_lib_set_err(\"null struct argument `{c_escape(p.name)}`\"); return 2; \}\n"
+                )
+                call.push(f"*{p.name}_ptr")
+            case _:
+                ps.push(f"{c_elem_ty(p.ty, info)} {p.name}")
+                call.push(p.name)
+    match item.ok_ty:
+        case Ty.Unit:
+            pass
+        case Ty.Str:
+            ps.push("char **out_ptr")
+            ps.push("int64_t *out_len")
+            call.push("out_ptr")
+            call.push("out_len")
+        case Ty.Array(elem):
+            ps.push(f"{c_elem_ty(elem, info)} **out_ptr")
+            ps.push("int64_t *out_len")
+            call.push("out_ptr")
+            call.push("out_len")
+        case _:
+            ps.push(f"{c_elem_ty(item.ok_ty, info)} *out_val")
+            call.push("out_val")
+    let pstr = ", ".join(ps) if len(ps) > 0 else "void"
+    let cstr = ", ".join(call)
+    return (
+        f"BRINE_EXPORT int32_t __brine_ptr_{name}({pstr}) \{\n"
+        + "".join(checks)
+        + f"    return {name}({cstr});\n"
+        + "}\n\n"
+    )
+
+# Exported linker symbol names for `--target wasm` library modules.
+fn wasm_export_symbols(items: [ExportItem]) -> [str]:
+    var syms = [
+        "brine_lib_alloc",
+        "brine_lib_free",
+        "brine_lib_last_error",
+        "brine_lib_last_error_len"
+    ]
+    for item in items:
+        syms.push(item.f.name)
+        if has_struct_param(item):
+            syms.push("__brine_ptr_" + item.f.name)
+    return syms
 
 fn guard_ident(name: str) -> str:
     var out = ""
@@ -566,7 +652,9 @@ fn emit_header(lib_name: str, items: [ExportItem], info: ProgramInfo, sm: Source
     o += "#define BRINE_PANIC 3\n\n"
     o += "/* Thread-local error message from the last non-zero status on this thread. */\n"
     o += "const char *brine_lib_last_error(void);\n"
-    o += "/* Free any array or string buffer returned via an out_ptr parameter. */\n"
+    o += "int64_t brine_lib_last_error_len(void);\n"
+    o += "/* Allocate or free buffers across the FFI / WebAssembly boundary. */\n"
+    o += "void *brine_lib_alloc(int64_t n);\n"
     o += "void brine_lib_free(void *ptr);\n\n"
     let sids = collect_structs(items)
     for sid in sids:
@@ -956,4 +1044,1055 @@ fn emit_python(
         exports.push("\"" + item.f.name + "\"")
     let all_names = ", ".join(exports)
     o += f"\n__all__ = [{all_names}]\n"
+    return o
+
+# ================================================================ Rust bindings
+
+fn rs_scalar(t: Ty) -> str:
+    match t:
+        case Ty.Int(IntTy.I8):
+            return "i8"
+        case Ty.Int(IntTy.I16):
+            return "i16"
+        case Ty.Int(IntTy.I32):
+            return "i32"
+        case Ty.Int(IntTy.I64):
+            return "i64"
+        case Ty.Int(IntTy.U8):
+            return "u8"
+        case Ty.Int(IntTy.U16):
+            return "u16"
+        case Ty.Int(IntTy.U32):
+            return "u32"
+        case Ty.Int(IntTy.U64):
+            return "u64"
+        case Ty.Float(FloatTy.F32):
+            return "f32"
+        case Ty.Float(FloatTy.F64):
+            return "f64"
+        case Ty.Bool:
+            return "bool"
+        case _:
+            return "i64"
+
+fn rs_elem_ty(t: Ty, info: ProgramInfo) -> str:
+    match t:
+        case Ty.Struct(sid):
+            return info.structs[sid].name
+        case _:
+            return rs_scalar(t)
+
+fn rs_param_in(t: Ty, info: ProgramInfo) -> str:
+    match t:
+        case Ty.Str:
+            return "&str"
+        case Ty.Array(elem):
+            return "&[" + rs_elem_ty(elem, info) + "]"
+        case _:
+            return rs_elem_ty(t, info)
+
+fn rs_ret_out(t: Ty, info: ProgramInfo) -> str:
+    match t:
+        case Ty.Unit:
+            return "()"
+        case Ty.Str:
+            return "String"
+        case Ty.Array(elem):
+            return "Vec<" + rs_elem_ty(elem, info) + ">"
+        case _:
+            return rs_elem_ty(t, info)
+
+fn rs_ident(name: str) -> str:
+    if name == "self" or name == "Self" or name == "super" or name == "crate":
+        return name + "_"
+    let kws = [
+        "as",
+        "break",
+        "const",
+        "continue",
+        "else",
+        "enum",
+        "extern",
+        "false",
+        "fn",
+        "for",
+        "if",
+        "impl",
+        "in",
+        "let",
+        "loop",
+        "match",
+        "mod",
+        "move",
+        "mut",
+        "pub",
+        "ref",
+        "return",
+        "static",
+        "struct",
+        "trait",
+        "true",
+        "type",
+        "unsafe",
+        "use",
+        "where",
+        "while",
+        "async",
+        "await",
+        "dyn",
+        "abstract",
+        "become",
+        "box",
+        "do",
+        "final",
+        "macro",
+        "override",
+        "priv",
+        "try",
+        "typeof",
+        "unsized",
+        "virtual",
+        "yield",
+        "gen"
+    ]
+    if name in kws:
+        return "r#" + name
+    return name
+
+# Emits zero-boilerplate, zero-dependency safe Rust FFI bindings (`<stem>.rs`).
+fn emit_rust(lib_name: str, items: [ExportItem], info: ProgramInfo, sm: SourceMap) -> str:
+    var o = f"// Generated by brine — verified Rust FFI bindings for `{lib_name}`.\n"
+    o += "#![allow(dead_code, non_camel_case_types, non_snake_case, unused_unsafe)]\n\n"
+    o += "use std::ffi::{c_char, c_void, CStr};\n\n"
+    let sids = collect_structs(items)
+    for sid in sids:
+        let si = info.structs[sid]
+        for inv in si.invariants:
+            o += "/// invariant: " + snippet(sm, inv.span) + "\n"
+        o += "#[repr(C)]\n"
+        o += "#[derive(Debug, Clone, Copy, PartialEq, Default)]\n"
+        o += f"pub struct {rs_ident(si.name)} \{\n"
+        for fname, ft in si.fields:
+            o += f"    pub {rs_ident(fname)}: {rs_scalar(ft)},\n"
+        o += "}\n\n"
+    o += "mod ffi {\n"
+    o += "    use super::*;\n"
+    o += "    unsafe extern \"C\" {\n"
+    o += "        pub fn brine_lib_last_error() -> *const c_char;\n"
+    o += "        pub fn brine_lib_last_error_len() -> i64;\n"
+    o += "        pub fn brine_lib_free(ptr: *mut c_void);\n"
+    for item in items:
+        let rfn = rs_ident(item.f.name)
+        var ps: [str] = []
+        for p in item.sig.params:
+            let rpn = rs_ident(p.name)
+            match p.ty:
+                case Ty.Str:
+                    ps.push(f"{p.name}_ptr: *const c_char")
+                    ps.push(f"{p.name}_len: i64")
+                case Ty.Array(elem):
+                    ps.push(f"{p.name}_ptr: *const {rs_elem_ty(elem, info)}")
+                    ps.push(f"{p.name}_len: i64")
+                case _:
+                    ps.push(f"{rpn}: {rs_elem_ty(p.ty, info)}")
+        match item.ok_ty:
+            case Ty.Unit:
+                pass
+            case Ty.Str:
+                ps.push("out_ptr: *mut *mut c_char")
+                ps.push("out_len: *mut i64")
+            case Ty.Array(elem):
+                ps.push(f"out_ptr: *mut *mut {rs_elem_ty(elem, info)}")
+                ps.push("out_len: *mut i64")
+            case _:
+                ps.push(f"out_val: *mut {rs_elem_ty(item.ok_ty, info)}")
+        let pstr = ", ".join(ps)
+        if rfn != item.f.name:
+            o += f"        #[link_name = \"{c_escape(item.f.name)}\"]\n"
+        o += f"        pub fn {rfn}({pstr}) -> i32;\n"
+    o += "    }\n"
+    o += "}\n\n"
+    o += "fn last_error() -> String {\n"
+    o += "    unsafe {\n"
+    o += "        let p = ffi::brine_lib_last_error();\n"
+    o += "        if p.is_null() { return \"brine call failed\".to_string(); }\n"
+    o += "        let n = ffi::brine_lib_last_error_len();\n"
+    o += "        if n > 0 {\n"
+    o += "            let slice = std::slice::from_raw_parts(p as *const u8, n as usize);\n"
+    o += "            return String::from_utf8_lossy(slice).into_owned();\n"
+    o += "        }\n"
+    o += "        CStr::from_ptr(p).to_string_lossy().into_owned()\n"
+    o += "    }\n"
+    o += "}\n\n"
+    for item in items:
+        let name = item.f.name
+        let rfn = rs_ident(name)
+        if item.rule != "":
+            o += f"/// Verified under RULES.br rule \"{item.rule}\" (panic-free & terminating).\n"
+        for r in item.f.requires:
+            o += "/// requires: " + snippet(sm, r.span) + "\n"
+        for e in item.f.ensures:
+            o += "/// ensures: " + snippet(sm, e.span) + "\n"
+        var ps: [str] = []
+        var cargs: [str] = []
+        for p in item.sig.params:
+            let rpn = rs_ident(p.name)
+            ps.push(f"{rpn}: {rs_param_in(p.ty, info)}")
+            match p.ty:
+                case Ty.Str:
+                    cargs.push(f"{rpn}.as_ptr() as *const c_char")
+                    cargs.push(f"{rpn}.len() as i64")
+                case Ty.Array(_):
+                    cargs.push(f"{rpn}.as_ptr()")
+                    cargs.push(f"{rpn}.len() as i64")
+                case _:
+                    cargs.push(rpn)
+        let psig = ", ".join(ps)
+        let rty = rs_ret_out(item.ok_ty, info)
+        o += f"pub fn {rfn}({psig}) -> Result<{rty}, String> \{\n"
+        match item.ok_ty:
+            case Ty.Unit:
+                let cl = ", ".join(cargs)
+                o += f"    let rc = unsafe \{ ffi::{rfn}({cl}) \};\n"
+                o += "    if rc != 0 { return Err(last_error()); }\n"
+                o += "    Ok(())\n"
+            case Ty.Str:
+                o += "    let mut out_ptr: *mut c_char = std::ptr::null_mut();\n"
+                o += "    let mut out_len: i64 = 0;\n"
+                cargs.push("&mut out_ptr")
+                cargs.push("&mut out_len")
+                let cl = ", ".join(cargs)
+                o += f"    let rc = unsafe \{ ffi::{rfn}({cl}) \};\n"
+                o += "    if rc != 0 {\n"
+                o += "        if !out_ptr.is_null() { unsafe { ffi::brine_lib_free(out_ptr as *mut c_void); } }\n"
+                o += "        return Err(last_error());\n"
+                o += "    }\n"
+                o += "    let res = if out_len <= 0 || out_ptr.is_null() {\n"
+                o += "        String::new()\n"
+                o += "    } else {\n"
+                o += "        let slice = unsafe { std::slice::from_raw_parts(out_ptr as *const u8, out_len as usize) };\n"
+                o += "        String::from_utf8_lossy(slice).into_owned()\n"
+                o += "    };\n"
+                o += "    if !out_ptr.is_null() { unsafe { ffi::brine_lib_free(out_ptr as *mut c_void); } }\n"
+                o += "    Ok(res)\n"
+            case Ty.Array(elem):
+                let et = rs_elem_ty(elem, info)
+                o += f"    let mut out_ptr: *mut {et} = std::ptr::null_mut();\n"
+                o += "    let mut out_len: i64 = 0;\n"
+                cargs.push("&mut out_ptr")
+                cargs.push("&mut out_len")
+                let cl = ", ".join(cargs)
+                o += f"    let rc = unsafe \{ ffi::{rfn}({cl}) \};\n"
+                o += "    if rc != 0 {\n"
+                o += "        if !out_ptr.is_null() { unsafe { ffi::brine_lib_free(out_ptr as *mut c_void); } }\n"
+                o += "        return Err(last_error());\n"
+                o += "    }\n"
+                o += "    let res = if out_len <= 0 || out_ptr.is_null() {\n"
+                o += "        Vec::new()\n"
+                o += "    } else {\n"
+                o += "        unsafe { std::slice::from_raw_parts(out_ptr, out_len as usize).to_vec() }\n"
+                o += "    };\n"
+                o += "    if !out_ptr.is_null() { unsafe { ffi::brine_lib_free(out_ptr as *mut c_void); } }\n"
+                o += "    Ok(res)\n"
+            case _:
+                let et = rs_elem_ty(item.ok_ty, info)
+                o += f"    let mut out_val: {et} = Default::default();\n"
+                cargs.push("&mut out_val")
+                let cl = ", ".join(cargs)
+                o += f"    let rc = unsafe \{ ffi::{rfn}({cl}) \};\n"
+                o += "    if rc != 0 { return Err(last_error()); }\n"
+                o += "    Ok(out_val)\n"
+        o += "}\n\n"
+    return o
+
+# ================================================================ TypeScript bindings
+
+fn ts_scalar(t: Ty) -> str:
+    match t:
+        case Ty.Int(IntTy.I64) | Ty.Int(IntTy.U64):
+            return "bigint | number"
+        case Ty.Bool:
+            return "boolean"
+        case _:
+            return "number"
+
+fn ts_ret_scalar(t: Ty) -> str:
+    match t:
+        case Ty.Int(IntTy.I64) | Ty.Int(IntTy.U64):
+            return "bigint"
+        case Ty.Bool:
+            return "boolean"
+        case _:
+            return "number"
+
+fn ts_elem_ty(t: Ty, info: ProgramInfo) -> str:
+    match t:
+        case Ty.Struct(sid):
+            return info.structs[sid].name
+        case _:
+            return ts_ret_scalar(t)
+
+fn ts_in_ty(t: Ty, info: ProgramInfo) -> str:
+    match t:
+        case Ty.Str:
+            return "string"
+        case Ty.Array(Ty.Int(IntTy.U8)):
+            return "Uint8Array | number[]"
+        case Ty.Array(Ty.Int(IntTy.I64)):
+            return "BigInt64Array | (bigint | number)[]"
+        case Ty.Array(Ty.Int(IntTy.U64)):
+            return "BigUint64Array | (bigint | number)[]"
+        case Ty.Array(Ty.Float(FloatTy.F64)):
+            return "Float64Array | number[]"
+        case Ty.Array(Ty.Float(FloatTy.F32)):
+            return "Float32Array | number[]"
+        case Ty.Array(elem):
+            return ts_elem_ty(elem, info) + "[]"
+        case Ty.Struct(sid):
+            return info.structs[sid].name
+        case _:
+            return ts_scalar(t)
+
+fn ts_out_ty(t: Ty, info: ProgramInfo) -> str:
+    match t:
+        case Ty.Unit:
+            return "void"
+        case Ty.Str:
+            return "string"
+        case Ty.Array(Ty.Int(IntTy.U8)):
+            return "Uint8Array"
+        case Ty.Array(Ty.Int(IntTy.I64)):
+            return "BigInt64Array"
+        case Ty.Array(Ty.Int(IntTy.U64)):
+            return "BigUint64Array"
+        case Ty.Array(Ty.Float(FloatTy.F64)):
+            return "Float64Array"
+        case Ty.Array(Ty.Float(FloatTy.F32)):
+            return "Float32Array"
+        case Ty.Array(elem):
+            return ts_elem_ty(elem, info) + "[]"
+        case Ty.Struct(sid):
+            return info.structs[sid].name
+        case _:
+            return ts_ret_scalar(t)
+
+fn dv_get(t: Ty, off_expr: str) -> str:
+    match t:
+        case Ty.Int(IntTy.I8):
+            return f"dv.getInt8({off_expr})"
+        case Ty.Int(IntTy.I16):
+            return f"dv.getInt16({off_expr}, true)"
+        case Ty.Int(IntTy.I32):
+            return f"dv.getInt32({off_expr}, true)"
+        case Ty.Int(IntTy.I64):
+            return f"dv.getBigInt64({off_expr}, true)"
+        case Ty.Int(IntTy.U8):
+            return f"dv.getUint8({off_expr})"
+        case Ty.Int(IntTy.U16):
+            return f"dv.getUint16({off_expr}, true)"
+        case Ty.Int(IntTy.U32):
+            return f"dv.getUint32({off_expr}, true)"
+        case Ty.Int(IntTy.U64):
+            return f"dv.getBigUint64({off_expr}, true)"
+        case Ty.Float(FloatTy.F32):
+            return f"dv.getFloat32({off_expr}, true)"
+        case Ty.Float(FloatTy.F64):
+            return f"dv.getFloat64({off_expr}, true)"
+        case Ty.Bool:
+            return f"(dv.getUint8({off_expr}) !== 0)"
+        case _:
+            return f"dv.getBigInt64({off_expr}, true)"
+
+fn ts_ident_name(name: str) -> str:
+    let kws = [
+        "break",
+        "case",
+        "catch",
+        "class",
+        "const",
+        "continue",
+        "debugger",
+        "default",
+        "delete",
+        "do",
+        "else",
+        "enum",
+        "export",
+        "extends",
+        "false",
+        "finally",
+        "for",
+        "function",
+        "if",
+        "import",
+        "in",
+        "instanceof",
+        "new",
+        "null",
+        "return",
+        "super",
+        "switch",
+        "this",
+        "throw",
+        "true",
+        "try",
+        "typeof",
+        "var",
+        "void",
+        "while",
+        "with",
+        "yield",
+        "let",
+        "static",
+        "implements",
+        "interface",
+        "package",
+        "private",
+        "protected",
+        "public",
+        "await",
+        "eval",
+        "arguments"
+    ]
+    if name in kws:
+        return name + "_"
+    return name
+
+fn emit_ts_int_validators() -> str:
+    var o = "const _I64_MIN = -9223372036854775808n;\n"
+    o += "const _I64_MAX = 9223372036854775807n;\n"
+    o += "const _U64_MAX = 18446744073709551615n;\n\n"
+    o += "function _checkI64(v: bigint | number, name: string): bigint {\n"
+    o += "  let b: bigint;\n"
+    o += "  if (typeof v === \"bigint\") {\n"
+    o += "    b = v;\n"
+    o += "  } else if (typeof v === \"number\" && Number.isSafeInteger(v)) {\n"
+    o += "    b = BigInt(v);\n"
+    o += "  } else {\n"
+    o += "    throw new RangeError(`${name}: expected safe integer or bigint for i64, got ${String(v)}`);\n"
+    o += "  }\n"
+    o += "  if (b < _I64_MIN || b > _I64_MAX) {\n"
+    o += "    throw new RangeError(`${name}: i64 value ${b.toString()} out of range`);\n"
+    o += "  }\n"
+    o += "  return b;\n"
+    o += "}\n\n"
+    o += "function _checkU64(v: bigint | number, name: string): bigint {\n"
+    o += "  let b: bigint;\n"
+    o += "  if (typeof v === \"bigint\") {\n"
+    o += "    b = v;\n"
+    o += "  } else if (typeof v === \"number\" && Number.isSafeInteger(v)) {\n"
+    o += "    b = BigInt(v);\n"
+    o += "  } else {\n"
+    o += "    throw new RangeError(`${name}: expected safe integer or bigint for u64, got ${String(v)}`);\n"
+    o += "  }\n"
+    o += "  if (b < 0n || b > _U64_MAX) {\n"
+    o += "    throw new RangeError(`${name}: u64 value ${b.toString()} out of range`);\n"
+    o += "  }\n"
+    o += "  return b;\n"
+    o += "}\n\n"
+    o += "function _checkInt(v: number, min: number, max: number, name: string): number {\n"
+    o += "  if (typeof v !== \"number\" || !Number.isInteger(v) || v < min || v > max) {\n"
+    o += "    throw new RangeError(`${name}: integer value ${String(v)} out of range [${min}, ${max}]`);\n"
+    o += "  }\n"
+    o += "  return v;\n"
+    o += "}\n\n"
+    return o
+
+fn dv_set(t: Ty, off_expr: str, val_expr: str, label: str) -> str:
+    let q = "\"" + c_escape(label) + "\""
+    match t:
+        case Ty.Int(IntTy.I8):
+            return f"dv.setInt8({off_expr}, _checkInt({val_expr}, -128, 127, {q}))"
+        case Ty.Int(IntTy.I16):
+            return f"dv.setInt16({off_expr}, _checkInt({val_expr}, -32768, 32767, {q}), true)"
+        case Ty.Int(IntTy.I32):
+            return f"dv.setInt32({off_expr}, _checkInt({val_expr}, -2147483648, 2147483647, {q}), true)"
+        case Ty.Int(IntTy.I64):
+            return f"dv.setBigInt64({off_expr}, _checkI64({val_expr}, {q}), true)"
+        case Ty.Int(IntTy.U8):
+            return f"dv.setUint8({off_expr}, _checkInt({val_expr}, 0, 255, {q}))"
+        case Ty.Int(IntTy.U16):
+            return f"dv.setUint16({off_expr}, _checkInt({val_expr}, 0, 65535, {q}), true)"
+        case Ty.Int(IntTy.U32):
+            return f"dv.setUint32({off_expr}, _checkInt({val_expr}, 0, 4294967295, {q}), true)"
+        case Ty.Int(IntTy.U64):
+            return f"dv.setBigUint64({off_expr}, _checkU64({val_expr}, {q}), true)"
+        case Ty.Float(FloatTy.F32):
+            return f"dv.setFloat32({off_expr}, Number({val_expr}), true)"
+        case Ty.Float(FloatTy.F64):
+            return f"dv.setFloat64({off_expr}, Number({val_expr}), true)"
+        case Ty.Bool:
+            return f"dv.setUint8({off_expr}, {val_expr} ? 1 : 0)"
+        case _:
+            return f"dv.setBigInt64({off_expr}, _checkI64({val_expr}, {q}), true)"
+
+fn emit_ts_struct_helpers(sids: [int], info: ProgramInfo, sm: SourceMap) -> str:
+    var o = ""
+    for sid in sids:
+        let si = info.structs[sid]
+        let (sz, offs) = struct_layout(si)
+        if len(si.invariants) > 0:
+            o += "/**\n"
+            for inv in si.invariants:
+                o += " * invariant: " + snippet(sm, inv.span) + "\n"
+            o += " */\n"
+        o += f"export interface {si.name} \{\n"
+        for fname, ft in si.fields:
+            o += f"  {fname}: {ts_scalar(ft)};\n"
+        o += "}\n\n"
+        o += f"const SIZE_{si.name} = {sz};\n"
+        o += f"function pack_{si.name}(v: {si.name}, buf?: Uint8Array, base = 0): Uint8Array \{\n"
+        o += f"  const out = buf ?? new Uint8Array(SIZE_{si.name});\n"
+        o += "  const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);\n"
+        for i, fd in enumerate(si.fields):
+            let set_s = dv_set(fd.1, f"base + {offs[i]}", f"v.{fd.0}", f"{si.name}.{fd.0}")
+            o += f"  {set_s};\n"
+        o += "  return out;\n"
+        o += "}\n"
+        o += f"function unpack_{si.name}(dv: DataView, base = 0): {si.name} \{\n"
+        o += "  return {\n"
+        for i, fd in enumerate(si.fields):
+            let get_s = dv_get(fd.1, f"base + {offs[i]}")
+            o += f"    {fd.0}: {get_s},\n"
+        o += "  };\n"
+        o += "}\n\n"
+    return o
+
+fn bun_ffi_ty(t: Ty) -> str:
+    match t:
+        case Ty.Int(IntTy.I8):
+            return "FFIType.i8"
+        case Ty.Int(IntTy.I16):
+            return "FFIType.i16"
+        case Ty.Int(IntTy.I32):
+            return "FFIType.i32"
+        case Ty.Int(IntTy.I64):
+            return "FFIType.i64"
+        case Ty.Int(IntTy.U8):
+            return "FFIType.u8"
+        case Ty.Int(IntTy.U16):
+            return "FFIType.u16"
+        case Ty.Int(IntTy.U32):
+            return "FFIType.u32"
+        case Ty.Int(IntTy.U64):
+            return "FFIType.u64"
+        case Ty.Float(FloatTy.F32):
+            return "FFIType.f32"
+        case Ty.Float(FloatTy.F64):
+            return "FFIType.f64"
+        case Ty.Bool:
+            return "FFIType.bool"
+        case _:
+            return "FFIType.ptr"
+
+fn ts_arg_coerce(t: Ty, expr: str, label: str) -> str:
+    let q = "\"" + c_escape(label) + "\""
+    match t:
+        case Ty.Int(IntTy.I8):
+            return f"_checkInt({expr}, -128, 127, {q})"
+        case Ty.Int(IntTy.I16):
+            return f"_checkInt({expr}, -32768, 32767, {q})"
+        case Ty.Int(IntTy.I32):
+            return f"_checkInt({expr}, -2147483648, 2147483647, {q})"
+        case Ty.Int(IntTy.I64):
+            return f"_checkI64({expr}, {q})"
+        case Ty.Int(IntTy.U8):
+            return f"_checkInt({expr}, 0, 255, {q})"
+        case Ty.Int(IntTy.U16):
+            return f"_checkInt({expr}, 0, 65535, {q})"
+        case Ty.Int(IntTy.U32):
+            return f"_checkInt({expr}, 0, 4294967295, {q})"
+        case Ty.Int(IntTy.U64):
+            return f"_checkU64({expr}, {q})"
+        case Ty.Bool:
+            return f"Boolean({expr})"
+        case _:
+            return f"Number({expr})"
+
+fn ts_elem_size(t: Ty, info: ProgramInfo) -> int:
+    match t:
+        case Ty.Struct(sid):
+            return struct_layout(info.structs[sid]).0
+        case _:
+            return elem_size(t)
+
+# Emits zero-boilerplate TypeScript/Bun (`bun:ffi`) bindings (`<stem>.ts`).
+fn emit_ts_ffi(
+    lib_name: str,
+    shared_name: str,
+    items: [ExportItem],
+    info: ProgramInfo,
+    sm: SourceMap
+) -> str:
+    var o = f"// Generated by brine — verified TypeScript/Bun FFI bindings for `{lib_name}`.\n"
+    o += "import { dlopen, FFIType, ptr, CString, toArrayBuffer } from \"bun:ffi\";\n"
+    o += "import { dirname, join } from \"node:path\";\n"
+    o += "import { fileURLToPath } from \"node:url\";\n\n"
+    o += "const _enc = new TextEncoder();\n"
+    o += "const _dec = new TextDecoder(\"utf-8\");\n"
+    o += "const _dir = dirname(fileURLToPath(import.meta.url));\n"
+    o += f"const _libPath = join(_dir, \"{c_escape(shared_name)}\");\n\n"
+    o += emit_ts_int_validators()
+    let sids = collect_structs(items)
+    o += emit_ts_struct_helpers(sids, info, sm)
+    o += "const _lib = dlopen(_libPath, {\n"
+    o += "  brine_lib_last_error: { args: [], returns: FFIType.ptr },\n"
+    o += "  brine_lib_last_error_len: { args: [], returns: FFIType.i64 },\n"
+    o += "  brine_lib_free: { args: [FFIType.ptr], returns: FFIType.void },\n"
+    for item in items:
+        let use_ptr = has_struct_param(item)
+        let sym = "__brine_ptr_" + item.f.name if use_ptr else item.f.name
+        var args_t: [str] = []
+        for p in item.sig.params:
+            match p.ty:
+                case Ty.Str | Ty.Array(_):
+                    args_t.push("FFIType.ptr")
+                    args_t.push("FFIType.i64")
+                case Ty.Struct(_):
+                    args_t.push("FFIType.ptr")
+                case _:
+                    args_t.push(bun_ffi_ty(p.ty))
+        match item.ok_ty:
+            case Ty.Unit:
+                pass
+            case Ty.Str | Ty.Array(_):
+                args_t.push("FFIType.ptr")
+                args_t.push("FFIType.ptr")
+            case _:
+                args_t.push("FFIType.ptr")
+        let alist = ", ".join(args_t)
+        o += f"  \"{c_escape(sym)}\": \{ args: [{alist}], returns: FFIType.i32 \},\n"
+    o += "});\n\n"
+    o += "function _checkStatus(rc: number): void {\n"
+    o += "  if (rc === 0) return;\n"
+    o += "  const p = _lib.symbols.brine_lib_last_error();\n"
+    o += "  const n = Number(_lib.symbols.brine_lib_last_error_len());\n"
+    o += "  const msg = p ? (n > 0 ? _dec.decode(new Uint8Array(toArrayBuffer(p as any, 0, n))) : new CString(p).toString()) : \"brine call failed\";\n"
+    o += "  throw new Error(msg);\n"
+    o += "}\n\n"
+    for item in items:
+        let name = item.f.name
+        let fn_ts = ts_ident_name(name)
+        let use_ptr = has_struct_param(item)
+        let sym = "__brine_ptr_" + name if use_ptr else name
+        let sym_ref = f"(_lib.symbols as any)[\"{c_escape(sym)}\"]"
+        var ps: [str] = []
+        for p in item.sig.params:
+            ps.push(f"{ts_ident_name(p.name)}: {ts_in_ty(p.ty, info)}")
+        let psig = ", ".join(ps)
+        let rty = ts_out_ty(item.ok_ty, info)
+        o += f"export function {fn_ts}({psig}): {rty} \{\n"
+        var cargs: [str] = []
+        for i, p in enumerate(item.sig.params):
+            let pn = ts_ident_name(p.name)
+            match p.ty:
+                case Ty.Str:
+                    o += f"  const _b{i} = _enc.encode({pn});\n"
+                    o += f"  const _p{i} = _b{i}.byteLength > 0 ? ptr(_b{i}) : 0;\n"
+                    cargs.push(f"_p{i}")
+                    cargs.push(f"BigInt(_b{i}.byteLength)")
+                case Ty.Struct(sid):
+                    let sn = info.structs[sid].name
+                    o += f"  const _s{i} = pack_{sn}({pn});\n"
+                    cargs.push(f"ptr(_s{i})")
+                case Ty.Array(elem):
+                    let pl = c_escape(p.name)
+                    match elem:
+                        case Ty.Int(IntTy.U8):
+                            o += f"  const _a{i} = {pn} instanceof Uint8Array ? {pn} : Uint8Array.from({pn}, (x) => _checkInt(x, 0, 255, \"{pl}\"));\n"
+                            o += f"  const _p{i} = _a{i}.byteLength > 0 ? ptr(_a{i}) : 0;\n"
+                            cargs.push(f"_p{i}")
+                            cargs.push(f"BigInt(_a{i}.length)")
+                        case Ty.Int(IntTy.I64):
+                            o += f"  const _a{i} = {pn} instanceof BigInt64Array ? {pn} : BigInt64Array.from({pn}, (x) => _checkI64(x, \"{pl}\"));\n"
+                            o += f"  const _p{i} = _a{i}.byteLength > 0 ? ptr(_a{i}) : 0;\n"
+                            cargs.push(f"_p{i}")
+                            cargs.push(f"BigInt(_a{i}.length)")
+                        case Ty.Int(IntTy.U64):
+                            o += f"  const _a{i} = {pn} instanceof BigUint64Array ? {pn} : BigUint64Array.from({pn}, (x) => _checkU64(x, \"{pl}\"));\n"
+                            o += f"  const _p{i} = _a{i}.byteLength > 0 ? ptr(_a{i}) : 0;\n"
+                            cargs.push(f"_p{i}")
+                            cargs.push(f"BigInt(_a{i}.length)")
+                        case Ty.Float(FloatTy.F64):
+                            o += f"  const _a{i} = {pn} instanceof Float64Array ? {pn} : Float64Array.from({pn});\n"
+                            o += f"  const _p{i} = _a{i}.byteLength > 0 ? ptr(_a{i}) : 0;\n"
+                            cargs.push(f"_p{i}")
+                            cargs.push(f"BigInt(_a{i}.length)")
+                        case Ty.Float(FloatTy.F32):
+                            o += f"  const _a{i} = {pn} instanceof Float32Array ? {pn} : Float32Array.from({pn});\n"
+                            o += f"  const _p{i} = _a{i}.byteLength > 0 ? ptr(_a{i}) : 0;\n"
+                            cargs.push(f"_p{i}")
+                            cargs.push(f"BigInt(_a{i}.length)")
+                        case Ty.Struct(sid):
+                            let sn = info.structs[sid].name
+                            o += f"  const _a{i} = new Uint8Array({pn}.length * SIZE_{sn});\n"
+                            o += f"  for (let _j = 0; _j < {pn}.length; _j++) pack_{sn}({pn}[_j], _a{i}, _j * SIZE_{sn});\n"
+                            o += f"  const _p{i} = _a{i}.byteLength > 0 ? ptr(_a{i}) : 0;\n"
+                            cargs.push(f"_p{i}")
+                            cargs.push(f"BigInt({pn}.length)")
+                        case _:
+                            let esz = elem_size(elem)
+                            o += f"  const _a{i} = new Uint8Array({pn}.length * {esz});\n"
+                            o += f"  \{ const dv = new DataView(_a{i}.buffer); for (let _j = 0; _j < {pn}.length; _j++) {dv_set(elem, f"_j * {esz}", f"{pn}[_j]", p.name)}; \}\n"
+                            o += f"  const _p{i} = _a{i}.byteLength > 0 ? ptr(_a{i}) : 0;\n"
+                            cargs.push(f"_p{i}")
+                            cargs.push(f"BigInt({pn}.length)")
+                case _:
+                    cargs.push(ts_arg_coerce(p.ty, pn, p.name))
+        match item.ok_ty:
+            case Ty.Unit:
+                let cl = ", ".join(cargs)
+                o += f"  _checkStatus({sym_ref}({cl}));\n"
+            case Ty.Str:
+                o += "  const _outPtr = new BigUint64Array(1);\n"
+                o += "  const _outLen = new BigInt64Array(1);\n"
+                cargs.push("ptr(_outPtr)")
+                cargs.push("ptr(_outLen)")
+                let cl = ", ".join(cargs)
+                o += f"  const _rc = {sym_ref}({cl});\n"
+                o += "  const _rawPtr = Number(_outPtr[0]);\n"
+                o += "  try {\n"
+                o += "    _checkStatus(_rc);\n"
+                o += "    const _n = Number(_outLen[0]);\n"
+                o += "    if (_n === 0 || !_rawPtr) return \"\";\n"
+                o += "    return _dec.decode(new Uint8Array(toArrayBuffer(_rawPtr as any, 0, _n)));\n"
+                o += "  } finally {\n"
+                o += "    if (_rawPtr) _lib.symbols.brine_lib_free(_rawPtr as any);\n"
+                o += "  }\n"
+            case Ty.Array(elem):
+                o += "  const _outPtr = new BigUint64Array(1);\n"
+                o += "  const _outLen = new BigInt64Array(1);\n"
+                cargs.push("ptr(_outPtr)")
+                cargs.push("ptr(_outLen)")
+                let cl = ", ".join(cargs)
+                let esz = ts_elem_size(elem, info)
+                o += f"  const _rc = {sym_ref}({cl});\n"
+                o += "  const _rawPtr = Number(_outPtr[0]);\n"
+                o += "  try {\n"
+                o += "    _checkStatus(_rc);\n"
+                o += "    const _n = Number(_outLen[0]);\n"
+                match elem:
+                    case Ty.Int(IntTy.U8):
+                        o += "    if (_n === 0 || !_rawPtr) return new Uint8Array(0);\n"
+                        o += "    return new Uint8Array(toArrayBuffer(_rawPtr as any, 0, _n)).slice();\n"
+                    case Ty.Int(IntTy.I64):
+                        o += "    if (_n === 0 || !_rawPtr) return new BigInt64Array(0);\n"
+                        o += "    return new BigInt64Array(toArrayBuffer(_rawPtr as any, 0, _n * 8).slice(0));\n"
+                    case Ty.Int(IntTy.U64):
+                        o += "    if (_n === 0 || !_rawPtr) return new BigUint64Array(0);\n"
+                        o += "    return new BigUint64Array(toArrayBuffer(_rawPtr as any, 0, _n * 8).slice(0));\n"
+                    case Ty.Float(FloatTy.F64):
+                        o += "    if (_n === 0 || !_rawPtr) return new Float64Array(0);\n"
+                        o += "    return new Float64Array(toArrayBuffer(_rawPtr as any, 0, _n * 8).slice(0));\n"
+                    case Ty.Float(FloatTy.F32):
+                        o += "    if (_n === 0 || !_rawPtr) return new Float32Array(0);\n"
+                        o += "    return new Float32Array(toArrayBuffer(_rawPtr as any, 0, _n * 4).slice(0));\n"
+                    case Ty.Struct(sid):
+                        let sn = info.structs[sid].name
+                        o += "    if (_n === 0 || !_rawPtr) return [];\n"
+                        o += f"    const dv = new DataView(toArrayBuffer(_rawPtr as any, 0, _n * SIZE_{sn}));\n"
+                        o += f"    const res: {sn}[] = [];\n"
+                        o += f"    for (let _j = 0; _j < _n; _j++) res.push(unpack_{sn}(dv, _j * SIZE_{sn}));\n"
+                        o += "    return res;\n"
+                    case _:
+                        o += "    if (_n === 0 || !_rawPtr) return [];\n"
+                        o += f"    const dv = new DataView(toArrayBuffer(_rawPtr as any, 0, _n * {esz}));\n"
+                        o += f"    const res: {ts_ret_scalar(elem)}[] = [];\n"
+                        o += f"    for (let _j = 0; _j < _n; _j++) res.push({dv_get(elem, f"_j * {esz}")});\n"
+                        o += "    return res;\n"
+                o += "  } finally {\n"
+                o += "    if (_rawPtr) _lib.symbols.brine_lib_free(_rawPtr as any);\n"
+                o += "  }\n"
+            case Ty.Struct(sid):
+                let sn = info.structs[sid].name
+                o += f"  const _out = new Uint8Array(SIZE_{sn});\n"
+                cargs.push("ptr(_out)")
+                let cl = ", ".join(cargs)
+                o += f"  _checkStatus({sym_ref}({cl}));\n"
+                o += f"  return unpack_{sn}(new DataView(_out.buffer));\n"
+            case _:
+                let esz = elem_size(item.ok_ty)
+                o += f"  const _out = new Uint8Array({esz});\n"
+                cargs.push("ptr(_out)")
+                let cl = ", ".join(cargs)
+                o += f"  _checkStatus({sym_ref}({cl}));\n"
+                o += "  const dv = new DataView(_out.buffer);\n"
+                o += f"  return {dv_get(item.ok_ty, "0")};\n"
+        o += "}\n\n"
+    return o
+
+fn ts_ident(name: str) -> str:
+    var out = ""
+    for c in name.chars():
+        if c.is_alpha() or c.is_digit() or c == "_":
+            out += c
+        else:
+            out += "_"
+    if out == "" or out[0:1].is_digit():
+        out = "M" + out
+    return out[0:1].upper() + out[1:]
+
+# Emits a standalone typed TypeScript WebAssembly loader (`<stem>.ts`) for
+# `brine build --target wasm --emit-ts` (works in Browser, Edge, Node.js, Bun).
+fn emit_ts_wasm(
+    lib_name: str,
+    wasm_name: str,
+    items: [ExportItem],
+    info: ProgramInfo,
+    sm: SourceMap
+) -> str:
+    let mod_iface = ts_ident(lib_name) + "Module"
+    var o = f"// Generated by brine — typed WebAssembly bindings for `{lib_name}`.\n"
+    o += "// Works in Browser, Cloudflare Workers/Edge, Node.js, and Bun.\n\n"
+    o += emit_ts_int_validators()
+    let sids = collect_structs(items)
+    o += emit_ts_struct_helpers(sids, info, sm)
+    o += "const _enc = new TextEncoder();\n"
+    o += "const _dec = new TextDecoder(\"utf-8\");\n\n"
+    o += "function _wasiStubs(getMem: () => WebAssembly.Memory): WebAssembly.Imports {\n"
+    o += "  const base: Record<string, (...args: any[]) => any> = {\n"
+    o += "    args_sizes_get(argc: number, argvBufSize: number) { const dv = new DataView(getMem().buffer); dv.setUint32(argc, 0, true); dv.setUint32(argvBufSize, 0, true); return 0; },\n"
+    o += "    args_get() { return 0; },\n"
+    o += "    environ_sizes_get(c: number, s: number) { const dv = new DataView(getMem().buffer); dv.setUint32(c, 0, true); dv.setUint32(s, 0, true); return 0; },\n"
+    o += "    environ_get() { return 0; },\n"
+    o += "    clock_res_get(_id: number, out: number) { new DataView(getMem().buffer).setBigUint64(out, 1000000n, true); return 0; },\n"
+    o += "    clock_time_get(_id: number, _prec: bigint, out: number) { new DataView(getMem().buffer).setBigUint64(out, BigInt(Date.now()) * 1000000n, true); return 0; },\n"
+    o += "    fd_write(_fd: number, iovs: number, iovsLen: number, nwritten: number) {\n"
+    o += "      const dv = new DataView(getMem().buffer); let total = 0;\n"
+    o += "      for (let i = 0; i < iovsLen; i++) total += dv.getUint32(iovs + i * 8 + 4, true);\n"
+    o += "      dv.setUint32(nwritten, total, true); return 0;\n"
+    o += "    },\n"
+    o += "    fd_close() { return 0; },\n"
+    o += "    fd_fdstat_get() { return 0; },\n"
+    o += "    fd_fdstat_set_flags() { return 0; },\n"
+    o += "    fd_prestat_get() { return 8; },\n"
+    o += "    fd_prestat_dir_name() { return 8; },\n"
+    o += "    fd_seek() { return 0; },\n"
+    o += "    fd_read() { return 0; },\n"
+    o += "    path_open() { return 52; },\n"
+    o += "    poll_oneoff() { return 52; },\n"
+    o += "    sched_yield() { return 0; },\n"
+    o += "    proc_exit(code: number) { throw new Error(`brine wasm exited with code ${code}`); },\n"
+    o += "    random_get(buf: number, len: number) {\n"
+    o += "      const g = (globalThis as any).crypto;\n"
+    o += "      if (g && typeof g.getRandomValues === \"function\") g.getRandomValues(new Uint8Array(getMem().buffer, buf, len));\n"
+    o += "      return 0;\n"
+    o += "    },\n"
+    o += "  };\n"
+    o += "  const wasi = new Proxy(base, {\n"
+    o += "    get(target, prop) {\n"
+    o += "      if (typeof prop === \"string\" && prop in target) return target[prop];\n"
+    o += "      return () => 52;\n"
+    o += "    },\n"
+    o += "  });\n"
+    o += "  return { wasi_snapshot_preview1: wasi as unknown as WebAssembly.ModuleImports };\n"
+    o += "}\n\n"
+    o += f"export interface {mod_iface} \{\n"
+    for item in items:
+        var ps: [str] = []
+        for p in item.sig.params:
+            ps.push(f"{ts_ident_name(p.name)}: {ts_in_ty(p.ty, info)}")
+        let psig = ", ".join(ps)
+        o += f"  \"{c_escape(item.f.name)}\"({psig}): {ts_out_ty(item.ok_ty, info)};\n"
+    o += "}\n\n"
+    o += f"export async function load(source?: ArrayBuffer | ArrayBufferView | URL | string): Promise<{mod_iface}> \{\n"
+    o += "  let bytes: ArrayBuffer | ArrayBufferView;\n"
+    o += "  if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {\n"
+    o += "    bytes = source;\n"
+    o += "  } else {\n"
+    o += f"    const target = source ?? new URL(\"./{c_escape(wasm_name)}\", import.meta.url);\n"
+    o += "    const isHttp = typeof target === \"string\" ? /^https?:\\/\\//.test(target) : (target.protocol === \"http:\" || target.protocol === \"https:\");\n"
+    o += "    const hasProc = typeof (globalThis as any).process !== \"undefined\";\n"
+    o += "    if (typeof fetch === \"function\" && (isHttp || !hasProc)) {\n"
+    o += "      const resp = await fetch(target);\n"
+    o += "      if (!resp.ok) throw new Error(`failed to fetch wasm (${resp.status})`);\n"
+    o += "      bytes = await resp.arrayBuffer();\n"
+    o += "    } else {\n"
+    o += "      const fsMod = \"node:fs/promises\";\n"
+    o += "      const fs = await import(/* @vite-ignore */ fsMod);\n"
+    o += "      bytes = await fs.readFile(target);\n"
+    o += "    }\n"
+    o += "  }\n"
+    o += "  let mem!: WebAssembly.Memory;\n"
+    o += "  const raw = bytes instanceof ArrayBuffer ? bytes : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength).slice().buffer;\n"
+    o += "  const { instance } = await WebAssembly.instantiate(raw, _wasiStubs(() => mem));\n"
+    o += "  const ex = instance.exports as Record<string, any>;\n"
+    o += "  mem = ex.memory as WebAssembly.Memory;\n"
+    o += "  if (typeof ex._initialize === \"function\") ex._initialize();\n"
+    o += "  const alloc = (n: number): number => {\n"
+    o += "    const p = ex.brine_lib_alloc(BigInt(n)) as number;\n"
+    o += "    if (!p && n > 0) throw new Error(\"brine wasm allocation failed\");\n"
+    o += "    return p;\n"
+    o += "  };\n"
+    o += "  const free = (p: number): void => { if (p) ex.brine_lib_free(p); };\n"
+    o += "  const checkStatus = (rc: number): void => {\n"
+    o += "    if (rc === 0) return;\n"
+    o += "    const p = ex.brine_lib_last_error() as number;\n"
+    o += "    const n = Number(ex.brine_lib_last_error_len() as bigint);\n"
+    o += "    const msg = p && n > 0 ? _dec.decode(new Uint8Array(mem.buffer, p, n)) : \"brine wasm call failed\";\n"
+    o += "    throw new Error(msg);\n"
+    o += "  };\n"
+    o += "  return {\n"
+    for item in items:
+        let name = item.f.name
+        let use_ptr = has_struct_param(item)
+        let sym = "__brine_ptr_" + name if use_ptr else name
+        let sym_ref = f"ex[\"{c_escape(sym)}\"]"
+        var ps: [str] = []
+        for p in item.sig.params:
+            ps.push(f"{ts_ident_name(p.name)}: {ts_in_ty(p.ty, info)}")
+        let psig = ", ".join(ps)
+        o += f"    \"{c_escape(name)}\"({psig}): {ts_out_ty(item.ok_ty, info)} \{\n"
+        o += "      const _tmp: number[] = [];\n"
+        o += "      try {\n"
+        var cargs: [str] = []
+        for i, p in enumerate(item.sig.params):
+            let pn = ts_ident_name(p.name)
+            match p.ty:
+                case Ty.Str:
+                    o += f"        const _b{i} = _enc.encode({pn});\n"
+                    o += f"        const _p{i} = _b{i}.byteLength > 0 ? alloc(_b{i}.byteLength) : 0;\n"
+                    o += f"        if (_p{i}) \{ _tmp.push(_p{i}); new Uint8Array(mem.buffer, _p{i}, _b{i}.byteLength).set(_b{i}); \}\n"
+                    cargs.push(f"_p{i}")
+                    cargs.push(f"BigInt(_b{i}.byteLength)")
+                case Ty.Struct(sid):
+                    let sn = info.structs[sid].name
+                    o += f"        const _s{i} = pack_{sn}({pn});\n"
+                    o += f"        const _p{i} = alloc(SIZE_{sn}); _tmp.push(_p{i});\n"
+                    o += f"        new Uint8Array(mem.buffer, _p{i}, SIZE_{sn}).set(_s{i});\n"
+                    cargs.push(f"_p{i}")
+                case Ty.Array(elem):
+                    let esz = ts_elem_size(elem, info)
+                    let pl = c_escape(p.name)
+                    match elem:
+                        case Ty.Int(IntTy.U8):
+                            o += f"        const _a{i} = {pn} instanceof Uint8Array ? {pn} : Uint8Array.from({pn}, (x) => _checkInt(x, 0, 255, \"{pl}\"));\n"
+                            o += f"        const _p{i} = _a{i}.byteLength > 0 ? alloc(_a{i}.byteLength) : 0;\n"
+                            o += f"        if (_p{i}) \{ _tmp.push(_p{i}); new Uint8Array(mem.buffer, _p{i}, _a{i}.byteLength).set(_a{i}); \}\n"
+                            cargs.push(f"_p{i}")
+                            cargs.push(f"BigInt(_a{i}.length)")
+                        case Ty.Int(IntTy.I64):
+                            o += f"        const _a{i} = {pn} instanceof BigInt64Array ? {pn} : BigInt64Array.from({pn}, (x) => _checkI64(x, \"{pl}\"));\n"
+                            o += f"        const _p{i} = _a{i}.byteLength > 0 ? alloc(_a{i}.byteLength) : 0;\n"
+                            o += f"        if (_p{i}) \{ _tmp.push(_p{i}); new Uint8Array(mem.buffer, _p{i}, _a{i}.byteLength).set(new Uint8Array(_a{i}.buffer, _a{i}.byteOffset, _a{i}.byteLength)); \}\n"
+                            cargs.push(f"_p{i}")
+                            cargs.push(f"BigInt(_a{i}.length)")
+                        case Ty.Int(IntTy.U64):
+                            o += f"        const _a{i} = {pn} instanceof BigUint64Array ? {pn} : BigUint64Array.from({pn}, (x) => _checkU64(x, \"{pl}\"));\n"
+                            o += f"        const _p{i} = _a{i}.byteLength > 0 ? alloc(_a{i}.byteLength) : 0;\n"
+                            o += f"        if (_p{i}) \{ _tmp.push(_p{i}); new Uint8Array(mem.buffer, _p{i}, _a{i}.byteLength).set(new Uint8Array(_a{i}.buffer, _a{i}.byteOffset, _a{i}.byteLength)); \}\n"
+                            cargs.push(f"_p{i}")
+                            cargs.push(f"BigInt(_a{i}.length)")
+                        case Ty.Float(FloatTy.F64):
+                            o += f"        const _a{i} = {pn} instanceof Float64Array ? {pn} : Float64Array.from({pn});\n"
+                            o += f"        const _p{i} = _a{i}.byteLength > 0 ? alloc(_a{i}.byteLength) : 0;\n"
+                            o += f"        if (_p{i}) \{ _tmp.push(_p{i}); new Uint8Array(mem.buffer, _p{i}, _a{i}.byteLength).set(new Uint8Array(_a{i}.buffer, _a{i}.byteOffset, _a{i}.byteLength)); \}\n"
+                            cargs.push(f"_p{i}")
+                            cargs.push(f"BigInt(_a{i}.length)")
+                        case Ty.Float(FloatTy.F32):
+                            o += f"        const _a{i} = {pn} instanceof Float32Array ? {pn} : Float32Array.from({pn});\n"
+                            o += f"        const _p{i} = _a{i}.byteLength > 0 ? alloc(_a{i}.byteLength) : 0;\n"
+                            o += f"        if (_p{i}) \{ _tmp.push(_p{i}); new Uint8Array(mem.buffer, _p{i}, _a{i}.byteLength).set(new Uint8Array(_a{i}.buffer, _a{i}.byteOffset, _a{i}.byteLength)); \}\n"
+                            cargs.push(f"_p{i}")
+                            cargs.push(f"BigInt(_a{i}.length)")
+                        case Ty.Struct(sid):
+                            let sn = info.structs[sid].name
+                            o += f"        const _a{i} = new Uint8Array({pn}.length * SIZE_{sn});\n"
+                            o += f"        for (let _j = 0; _j < {pn}.length; _j++) pack_{sn}({pn}[_j], _a{i}, _j * SIZE_{sn});\n"
+                            o += f"        const _p{i} = _a{i}.byteLength > 0 ? alloc(_a{i}.byteLength) : 0;\n"
+                            o += f"        if (_p{i}) \{ _tmp.push(_p{i}); new Uint8Array(mem.buffer, _p{i}, _a{i}.byteLength).set(_a{i}); \}\n"
+                            cargs.push(f"_p{i}")
+                            cargs.push(f"BigInt({pn}.length)")
+                        case _:
+                            o += f"        const _a{i} = new Uint8Array({pn}.length * {esz});\n"
+                            o += f"        \{ const dv = new DataView(_a{i}.buffer); for (let _j = 0; _j < {pn}.length; _j++) {dv_set(elem, f"_j * {esz}", f"{pn}[_j]", p.name)}; \}\n"
+                            o += f"        const _p{i} = _a{i}.byteLength > 0 ? alloc(_a{i}.byteLength) : 0;\n"
+                            o += f"        if (_p{i}) \{ _tmp.push(_p{i}); new Uint8Array(mem.buffer, _p{i}, _a{i}.byteLength).set(_a{i}); \}\n"
+                            cargs.push(f"_p{i}")
+                            cargs.push(f"BigInt({pn}.length)")
+                case _:
+                    cargs.push(ts_arg_coerce(p.ty, pn, p.name))
+        match item.ok_ty:
+            case Ty.Unit:
+                let cl = ", ".join(cargs)
+                o += f"        checkStatus({sym_ref}({cl}));\n"
+            case Ty.Str:
+                o += "        const _op = alloc(8); _tmp.push(_op);\n"
+                o += "        const _ol = alloc(8); _tmp.push(_ol);\n"
+                cargs.push("_op")
+                cargs.push("_ol")
+                let cl = ", ".join(cargs)
+                o += f"        const _rc = {sym_ref}({cl});\n"
+                o += "        const _dv = new DataView(mem.buffer);\n"
+                o += "        const _rp = _dv.getUint32(_op, true);\n"
+                o += "        const _rn = Number(_dv.getBigInt64(_ol, true));\n"
+                o += "        try {\n"
+                o += "          checkStatus(_rc);\n"
+                o += "          if (!_rp || _rn <= 0) return \"\";\n"
+                o += "          return _dec.decode(new Uint8Array(mem.buffer, _rp, _rn).slice());\n"
+                o += "        } finally { free(_rp); }\n"
+            case Ty.Array(elem):
+                let esz = ts_elem_size(elem, info)
+                o += "        const _op = alloc(8); _tmp.push(_op);\n"
+                o += "        const _ol = alloc(8); _tmp.push(_ol);\n"
+                cargs.push("_op")
+                cargs.push("_ol")
+                let cl = ", ".join(cargs)
+                o += f"        const _rc = {sym_ref}({cl});\n"
+                o += "        const _dv = new DataView(mem.buffer);\n"
+                o += "        const _rp = _dv.getUint32(_op, true);\n"
+                o += "        const _rn = Number(_dv.getBigInt64(_ol, true));\n"
+                o += "        try {\n"
+                o += "          checkStatus(_rc);\n"
+                match elem:
+                    case Ty.Int(IntTy.U8):
+                        o += "          if (!_rp || _rn <= 0) return new Uint8Array(0);\n"
+                        o += "          return new Uint8Array(mem.buffer, _rp, _rn).slice();\n"
+                    case Ty.Int(IntTy.I64):
+                        o += "          if (!_rp || _rn <= 0) return new BigInt64Array(0);\n"
+                        o += "          return new BigInt64Array(mem.buffer.slice(_rp, _rp + _rn * 8));\n"
+                    case Ty.Int(IntTy.U64):
+                        o += "          if (!_rp || _rn <= 0) return new BigUint64Array(0);\n"
+                        o += "          return new BigUint64Array(mem.buffer.slice(_rp, _rp + _rn * 8));\n"
+                    case Ty.Float(FloatTy.F64):
+                        o += "          if (!_rp || _rn <= 0) return new Float64Array(0);\n"
+                        o += "          return new Float64Array(mem.buffer.slice(_rp, _rp + _rn * 8));\n"
+                    case Ty.Float(FloatTy.F32):
+                        o += "          if (!_rp || _rn <= 0) return new Float32Array(0);\n"
+                        o += "          return new Float32Array(mem.buffer.slice(_rp, _rp + _rn * 4));\n"
+                    case Ty.Struct(sid):
+                        let sn = info.structs[sid].name
+                        o += "          if (!_rp || _rn <= 0) return [];\n"
+                        o += f"          const dv = new DataView(mem.buffer, _rp, _rn * SIZE_{sn});\n"
+                        o += f"          const res: {sn}[] = [];\n"
+                        o += f"          for (let _j = 0; _j < _rn; _j++) res.push(unpack_{sn}(dv, _j * SIZE_{sn}));\n"
+                        o += "          return res;\n"
+                    case _:
+                        o += "          if (!_rp || _rn <= 0) return [];\n"
+                        o += f"          const dv = new DataView(mem.buffer, _rp, _rn * {esz});\n"
+                        o += f"          const res: {ts_ret_scalar(elem)}[] = [];\n"
+                        o += f"          for (let _j = 0; _j < _rn; _j++) res.push({dv_get(elem, f"_j * {esz}")});\n"
+                        o += "          return res;\n"
+                o += "        } finally { free(_rp); }\n"
+            case Ty.Struct(sid):
+                let sn = info.structs[sid].name
+                o += f"        const _ov = alloc(SIZE_{sn}); _tmp.push(_ov);\n"
+                cargs.push("_ov")
+                let cl = ", ".join(cargs)
+                o += f"        checkStatus({sym_ref}({cl}));\n"
+                o += f"        return unpack_{sn}(new DataView(mem.buffer, _ov, SIZE_{sn}));\n"
+            case _:
+                let esz = elem_size(item.ok_ty)
+                o += f"        const _ov = alloc({esz}); _tmp.push(_ov);\n"
+                cargs.push("_ov")
+                let cl = ", ".join(cargs)
+                o += f"        checkStatus({sym_ref}({cl}));\n"
+                o += f"        const dv = new DataView(mem.buffer, _ov, {esz});\n"
+                o += f"        return {dv_get(item.ok_ty, "0")};\n"
+        o += "      } finally {\n"
+        o += "        for (const p of _tmp) free(p);\n"
+        o += "      }\n"
+        o += "    },\n"
+    o += "  };\n"
+    o += "}\n"
     return o

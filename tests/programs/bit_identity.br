@@ -1,0 +1,110 @@
+# Cross-target bit-identity verification suite.
+#
+# Computes a standard bytewise 64-bit FNV-1a digest over a shared matrix of
+# parallel integer, 128-bit integer, floating-point (f64 and f32, including
+# signed zero and subnormals), reduction, and transcendental computations.
+# The printed 64-bit hex hash MUST be bit-identical across:
+# - 1-thread CPU, 4-thread CPU, 32-thread CPU
+# - Native x86-64 / AArch64 (dev and release)
+# - C backend (gcc/clang)
+# - WebAssembly (wasm32-wasip1)
+# - GPU offload (NVIDIA CUDA / Apple Metal)
+
+fn mix_u64_le(mut h: u64, x: u64) -> u64:
+    for b in 0..8:
+        let byte = (x >> u64(b * 8)) & u64(255)
+        h = (h ^ byte).wrapping_mul(1099511628211)
+    return h
+
+fn hex16(v: u64) -> str:
+    let digits = "0123456789abcdef"
+    var out: [str] = []
+    var sh = 60
+    while sh >= 0:
+        out.push(digits[int((v >> u64(sh)) & u64(15))])
+        sh -= 4
+    return "".join(out)
+
+fn main():
+    let n = 200000
+    # 1. Parallel integer map (GPU-eligible)
+    let im = par [u64(i).wrapping_mul(2654435761) ^ (u64(i) >> u64(3)) for i in 0..n]
+    # 2. Parallel integer sum reduction (signed 64-bit exact)
+    let isum = par sum((i * 17 - 100000) for i in 0..n)
+    # 3. Parallel f64 map with sqrt, abs, arithmetic (GPU-eligible)
+    let fm = par [sqrt(float(i) * 0.125 + 1.0) - float(i % 97) * 0.03125 for i in 0..n]
+    # 4. Cancellation-sensitive f64 parallel sum, min, max reductions (GPU-eligible)
+    let fsum = par sum(fm[i] * (1.0 if i % 2 == 0 else -1.0) for i in 0..n)
+    let fmin = par min(fm[i] for i in 0..n)
+    let fmax = par max(fm[i] for i in 0..n)
+    # 5. Parallel f32 map and sum reduction (GPU-eligible)
+    let f32m = par [f32(sqrt(float(i) * 0.25 + 0.5)) - f32(i % 31) * f32(0.125) for i in 0..n]
+    let f32sum = par sum(f32m[i] for i in 0..n)
+    # 6. GPU-eligible `par for` writing disjoint elements
+    var pf_gpu = [0.0] * n
+    par for i in 0..n:
+        let x = float(i + 1) * 0.001
+        pf_gpu[i] = sqrt(x) + float(i % 13) * 0.5
+    # 7. Signed-zero (-0.0 vs +0.0) and IEEE-754 subnormal preservation (f64 & f32)
+    let neg_zero_f64 = -0.0
+    let pos_zero_f64 = 0.0
+    let sub_f64 = par [
+        (
+            neg_zero_f64
+            if i % 3 == 0
+            else (pos_zero_f64 if i % 3 == 1 else 5.0e-324 * float(i % 17 + 1))
+        )
+        for i in 0..2048
+    ]
+    let sub_f64_sum = par sum(x for x in sub_f64)
+    let sub_f32 = par [
+        (f32(-0.0) if i % 2 == 0 else f32.from_bits(u32(1 + (i % 15)))) for i in 0..2048
+    ]
+    let sub_f32_sum = par sum(x for x in sub_f32)
+    # 8. 128-bit integer parallel map + reduction (i128 and u128)
+    let big_i128 = par [(i128(i) * i128(1000000000000) - i128(500000000000000)) for i in 0..4096]
+    let sum_i128 = par sum(x for x in big_i128)
+    let sum_u128 = par sum((u128(i) * u128(1000000000000) + u128(7)) for i in 0..4096)
+    # 9. Empty / single-element boundary reductions
+    let empty_f: [float] = []
+    let empty_sum = par sum(x for x in empty_f)
+    let one_sum = par sum(x for x in [-0.0])
+    # 10. CPU transcendental `par for` & `par map` (deterministic math library parity)
+    var pf = [0.0] * 16384
+    par for i in 0..16384:
+        let x = float(i + 1) * 0.001
+        pf[i] = hypot(x, float(i % 13) * 0.5) + atan2(x, 1.5)
+    let tm = par [sin(float(i) * 0.01) + cos(float(i) * 0.02) for i in 0..4096]
+    # Fold every bit of every result via standard bytewise 64-bit FNV-1a
+    var h: u64 = 14695981039346656037
+    for x in im:
+        h = mix_u64_le(h, x)
+    h = mix_u64_le(h, u64(isum & 0x7FFFFFFFFFFFFFFF))
+    h = mix_u64_le(h, u64(1) if isum < 0 else u64(0))
+    for x in fm:
+        h = mix_u64_le(h, x.to_bits())
+    h = mix_u64_le(h, fsum.to_bits())
+    h = mix_u64_le(h, fmin.to_bits())
+    h = mix_u64_le(h, fmax.to_bits())
+    for x in f32m:
+        h = mix_u64_le(h, u64(x.to_bits()))
+    h = mix_u64_le(h, u64(f32sum.to_bits()))
+    for x in pf_gpu:
+        h = mix_u64_le(h, x.to_bits())
+    for x in sub_f64:
+        h = mix_u64_le(h, x.to_bits())
+    h = mix_u64_le(h, sub_f64_sum.to_bits())
+    for x in sub_f32:
+        h = mix_u64_le(h, u64(x.to_bits()))
+    h = mix_u64_le(h, u64(sub_f32_sum.to_bits()))
+    h = mix_u64_le(h, u64(sum_i128 & i128(0xFFFFFFFFFFFFFFFF)))
+    h = mix_u64_le(h, u64((sum_i128 >> i128(64)) & i128(0xFFFFFFFFFFFFFFFF)))
+    h = mix_u64_le(h, u64(sum_u128 & u128(0xFFFFFFFFFFFFFFFF)))
+    h = mix_u64_le(h, u64((sum_u128 >> u128(64)) & u128(0xFFFFFFFFFFFFFFFF)))
+    h = mix_u64_le(h, empty_sum.to_bits())
+    h = mix_u64_le(h, one_sum.to_bits())
+    for x in pf:
+        h = mix_u64_le(h, x.to_bits())
+    for x in tm:
+        h = mix_u64_le(h, x.to_bits())
+    print("hash=" + hex16(h))

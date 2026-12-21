@@ -8,7 +8,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <math.h>
-#ifdef BRINE_LIB
+#if defined(BRINE_LIB) && !defined(__wasm__)
 #include <setjmp.h>
 #endif
 
@@ -1091,14 +1091,19 @@ brine_arr *brine_world_reduce_arr(const char *ed, brine_arr *xs, int op, const c
 
 /* ------------------------------------------------------------ shared library export ABI */
 #ifdef BRINE_LIB
-#ifdef _WIN32
+#if defined(_WIN32)
 #define BRINE_EXPORT __declspec(dllexport)
 #define BR_TLS __declspec(thread)
+#elif defined(__wasm__)
+#define BRINE_EXPORT __attribute__((visibility("default"), used))
+#define BR_TLS
 #else
 #define BRINE_EXPORT __attribute__((visibility("default")))
 #define BR_TLS _Thread_local
 #endif
+#if !defined(__wasm__)
 extern BR_TLS jmp_buf brine_lib_jmp;
+#endif
 extern BR_TLS int brine_lib_armed;
 void brine_lib_init(void);
 void brine_lib_clear_err(void);
@@ -1109,6 +1114,8 @@ int32_t brine_lib_arr_view(brine_arr *view, const void *p, int64_t n, int64_t es
 int32_t brine_lib_str_out(brine_str *s, char **out_ptr, int64_t *out_len);
 int32_t brine_lib_arr_out(brine_arr *a, int64_t esz, void **out_ptr, int64_t *out_len);
 BRINE_EXPORT const char *brine_lib_last_error(void);
+BRINE_EXPORT int64_t brine_lib_last_error_len(void);
+BRINE_EXPORT void *brine_lib_alloc(int64_t n);
 BRINE_EXPORT void brine_lib_free(void *p);
 #endif
 

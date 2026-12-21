@@ -62,7 +62,7 @@ upgrade. `brine doctor` checks your setup.
 
 | Variable | Effect |
 |---|---|
-| `BRINE_VERSION=0.9.2` | install a given version (default: the latest) |
+| `BRINE_VERSION=1.0.0` | install a given version (default: the latest) |
 | `BRINE_INSTALL=~/.brine` | where to install (the binary goes in `$BRINE_INSTALL/bin`) |
 | `BRINE_NO_MODIFY_PATH=1` | don't add brine to your `PATH` |
 
@@ -272,20 +272,28 @@ brine run world.br --ranks 4
 The compiler checks that every rank makes the same `world` calls in the same
 order, so a program can't hang waiting for a message that never comes.
 
-### Verified native libraries for Python & C
+### Drop-in verified libraries for C, Python, Rust, TypeScript & WASM
 
-Write your critical core once in brine, prove it with `RULES.br`, and drop it
-straight into Python or C:
+Write your critical boundary once in brine, prove it with `RULES.br`, and drop it
+straight into an existing C, Python, Rust, TypeScript/Bun, or WebAssembly codebase:
 
 ```sh
-brine build --lib --release examples/verified_core/core.br -o out/core
+# Shared library (.dll/.so/.dylib) + C11 header + Python + Rust + TypeScript/Bun
+brine build --lib --proven --emit-c-header --emit-rust --emit-ts examples/interop/ledger.br -o out/shared/ledger
+
+# Static library archive (.a) + C11 header + Rust
+brine build --lib --static --proven --emit-c-header --emit-rust examples/interop/ledger.br -o out/static/libledger.a
+
+# Standalone WebAssembly reactor (.wasm) + typed TypeScript loader (Browser/Edge/Node/Bun)
+brine build --target wasm --proven --emit-ts examples/interop/ledger.br -o out/wasm/ledger.wasm
 ```
 
-That emits a native shared library (`.dll`/`.so`/`.dylib`), a C11 header
-(`core.h`), and a zero-dependency typed Python 3 module (`core.py`) with
-automatic FFI boundary enforcement of every `struct invariant` and `requires`
-clause, zero-copy `BrineArray` / `memoryview` / `__array_interface__` buffers,
-and thread-local panic isolation. See [examples/verified_core](examples/verified_core/README.md).
+Native `--lib` builds require a system C compiler (`clang` or `gcc`), and `--target wasm`
+requires `wasi-sdk` (`WASI_SDK_PATH`). Every `export fn` gets an auto-generated runtime
+boundary wrapper at the FFI edge enforcing every `struct invariant` and `requires` clause
+on untrusted host inputs, while everything inside the module remains statically proven. See
+[examples/interop](examples/interop/README.md) and
+[examples/verified_core](examples/verified_core/README.md).
 
 ### WebAssembly and the browser
 
@@ -303,10 +311,11 @@ WebAssembly builds need [wasi-sdk](https://github.com/WebAssembly/wasi-sdk/relea
 |---|---|
 | `brine new <name>` | create a project (`brine init` in an existing folder) |
 | `brine run` | build and run (`--release`, `--threads N`, `--ranks N`, `--target wasm`) |
-| `brine build` | build a binary or shared library (`--release`, `--debug`, `--lib`, `-o`, `--target wasm\|web\|lib`) |
-| `brine check` | type-check and prove without building (`--report`, `--proven`) |
-| `brine test` | run the `test "...":` blocks |
-| `brine rules` | rule status (`approve`, `--explain`, `--receipt`) |
+| `brine build` | build an executable, library, or WASM (`--release`, `--lib`, `--static`, `--emit-c-header`, `--emit-rust`, `--emit-ts`, `--target wasm\|web\|lib`) |
+| `brine check` | type-check and prove without building (`--report`, `--proven`, `--fail-fast`, `--max-errors N`, `--no-cache`) |
+| `brine test` | run the `test "...":` blocks (`--shard i/n`, `--fail-fast`, `--target wasm`) |
+| `brine rules` | rule status (`approve`, `--explain`, `--receipt`, `--base rev`) |
+| `brine lock` / `verify-lock` | hash and verify `RULES.br`, `rules/`, and `# @locked` contracts in `brine.lock` (SHA-256) |
 | `brine spec-diff` | which contracts got weaker since a git revision (`--base main`) |
 | `brine fmt` | format code (`--check`) |
 | `brine lsp` | zero-dependency Language Server Protocol server over stdio JSON-RPC |
@@ -331,16 +340,19 @@ needed. Anywhere else, it builds through C.
 ## Learn more
 
 - [docs/QUICKREF.md](docs/QUICKREF.md): the whole language on one page (also `brine guide`)
-- [examples/](examples/): [verified_core/](examples/verified_core/README.md)
-  (verified shared library called from Python/C), [parallel.br](examples/parallel.br),
-  [contracts.br](examples/contracts.br), [world.br](examples/world.br),
-  [shapes/](examples/shapes/), [find_signal.br](examples/find_signal.br)
-  (proofs and the GPU together)
-- [docs/DESIGN.md](docs/DESIGN.md): philosophy, architecture and the
-  [roadmap](docs/DESIGN.md#5-roadmap)
+- [docs/STABILITY.md](docs/STABILITY.md): v1.0.0 stability guarantee (`RULES.br`, contracts, `--json` v1, `brine.lock` v1, C ABI v1)
+- [docs/TCB.md](docs/TCB.md): Trusted Computing Base audit (what is proven vs. assumed)
+- [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md): reproducible 5-task agentic verification benchmark ([`bench/agentic/`](bench/agentic/))
+- [skills/](skills/README.md): official coding-agent skills (`brine-implementer` and `brine-spec-author`)
+- [examples/](examples/): [interop/](examples/interop/README.md)
+  (drop-in C/Python/Rust/TypeScript/WASM library), [verified_core/](examples/verified_core/README.md),
+  [parallel.br](examples/parallel.br), [contracts.br](examples/contracts.br),
+  [world.br](examples/world.br), [shapes/](examples/shapes/), [find_signal.br](examples/find_signal.br)
+- [docs/DESIGN.md](docs/DESIGN.md): philosophy and architecture
 - [CHANGELOG.md](CHANGELOG.md): what changed in each release
 
-brine is young (0.x): the language can still change between minor releases.
+Brine **v1.0.0** freezes `RULES.br`, core contract semantics, `--json` v1 diagnostics,
+`brine.lock` v1, and the C ABI for all v1.x releases (see [docs/STABILITY.md](docs/STABILITY.md)).
 
 ## Contributing
 

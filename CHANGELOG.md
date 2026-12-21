@@ -5,6 +5,28 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) 
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-21
+First stable release: frozen `RULES.br` & contract semantics, flat `--json` v1 diagnostics with millisecond incremental proof caching, cryptographic `brine.lock` spec governance & official agent skills, hardened prover soundness & TCB audit, drop-in C/Rust/Python/TypeScript/WASM interop, and a reproducible 5-task agentic verification benchmark.
+
+### Added
+- **Machine-readable `--json` v1 diagnostic schema** (`schema_version: 1`): flat `error_code`, `file`, `line`, `col`, `rule_id`, `obligation_kind` (`requires`/`ensures`/`invariant`/`prove`/`safety`/`effect`/`race`/`control_flow`/`deadlock`/`termination`/`spec`), `counterexample_witness`, and `suggested_fix` across `brine check`, `brine build`, `brine test`, `brine verify-lock`, `brine explain <CODE> --json`, and `brine check --report --json` (100% backward compatible with existing JSON fields).
+- **Incremental per-function proof cache** (`compiler/proofcache.br` v2) keyed by resolved typed AST, canonical module-qualified type identities, folded constants/arrays, `embed()` payloads, defaults, and `RULES.br` hash with SHA-256 integrity and AST check-site validation, plus `need_rt = false` fast frontend checking (~10 ms edit-verify loops).
+- **Agentic loop controls:** `--fail-fast`, `--max-errors <N>`, and `--no-cache` on `check`, `build`, `run`, and `test`.
+- **Cryptographic specification locking (`E0616`):** `brine lock` and `brine verify-lock` hash `RULES.br`, each rule, `rules/**/*.br` vocabulary, `# @locked` contract surfaces (allowing body edits), and `# @locked-start`..`# @locked-end` blocks via pure-Brine FIPS 180-4 SHA-256 (`compiler/sha256.br`) into a tamper-evident `brine.lock` manifest using Brine's lexer and parser.
+- **First-party agent skills & CI governance:** [`skills/brine-implementer/`](skills/brine-implementer/) and [`skills/brine-spec-author/`](skills/brine-spec-author/), composite GitHub Action [`.github/actions/verify-spec-lock/`](.github/actions/verify-spec-lock/action.yml), staged-index pre-commit hook [`scripts/pre-commit-spec-lock.sh`](scripts/pre-commit-spec-lock.sh), `.pre-commit-hooks.yaml`, and `templates/CODEOWNERS.example`.
+- **Trusted Computing Base audit & cross-target bit-identity matrix:** [`docs/TCB.md`](docs/TCB.md), 33-case adversarial soundness test gauntlet, and `tests/programs/bit_identity.br` verifying bytewise 64-bit FNV-1a bit-identity across 1t/4t/32t CPU, C backend, CUDA/Metal GPU, and WASM32.
+- **Production interop (C ABI v1 + WASM reactor):** static library archives (`brine build --lib --static` → `.a`), Windows `.lib` COFF import libraries, `--emit-c-header`, safe Rust edition-2024 bindings (`--emit-rust`), typed TypeScript/Bun FFI bindings (`--emit-ts` with `--lib`, with strict range checking and pointer-ABI struct trampolines `__brine_ptr_*`), standalone WebAssembly reactor + TypeScript loader (`brine build --target wasm --emit-ts`), and multi-language [`examples/interop/`](examples/interop/).
+- **5-task agentic verification benchmark & technical report:** [`bench/agentic/`](bench/agentic/) (financial ledger, binary protocol parser, parallel ring buffer, RBAC policy evaluator, deterministic fixed-point physics kernel), reproducible harness [`bench/agentic/run_bench.py`](bench/agentic/run_bench.py), [`bench/agentic/RESULTS.json`](bench/agentic/RESULTS.json), and [`docs/BENCHMARK_REPORT.md`](docs/BENCHMARK_REPORT.md).
+- **v1.0.0 Stability & Compatibility Guarantee:** [`docs/STABILITY.md`](docs/STABILITY.md) freezing `RULES.br`, core contract semantics, `--json` v1 schema, `brine.lock` v1, and C ABI v1.
+
+### Fixed
+- Blocked direct and mutually recursive circular postconditions from assuming contracts currently being established (`compute_spec_sccs` + `ensures_stack` in `compiler/verify.br`).
+- Preserved callee pre-state (`old_env`) inside quantified facts (`QFact`) so `old()` in `forall`/`exists` postconditions evaluates in the callee's entry state.
+- Evaluated `while` loop `decreases` measures before mutating loop guards and disabled unsound automatic measure inference when a guard mutates loop variables.
+- Required proven callee preconditions before unfolding or applying congruence to specification calls in `eval_pure_call`.
+- Isolated panics inside parallel `par` / `par(...)` worker threads under `--lib` (`runtime/brine_rt.c`) so worker panics propagate cleanly to the calling FFI thread instead of crashing the host process.
+- Fixed WASM32 return/error pointer-slot marshalling (`brine_pslot` + `BR_LDP`), preserved embedded NUL bytes in `brine_lib_last_error_len()`, guarded `brine_lib_alloc` against `n < 0` and `n > SIZE_MAX`, and conditioned `brine rules --receipt` termination claims on passing verification.
+
 ## [0.11.0] - 2026-12-10
 Embeddable verified shared libraries for C and Python, a built-in zero-dependency LSP server, and major prover upgrades with adversarial soundness hardening.
 
@@ -651,7 +673,8 @@ The first version.
 - The compiler is written in brine and builds itself; `bootstrap/brinec.c` builds it
   from scratch with only a C compiler.
 
-[Unreleased]: https://github.com/brinelang/brine/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/brinelang/brine/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/brinelang/brine/compare/v0.11.0...v1.0.0
 [0.11.0]: https://github.com/brinelang/brine/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/brinelang/brine/compare/v0.9.2...v0.10.0
 [0.9.2]: https://github.com/brinelang/brine/compare/v0.9.1...v0.9.2

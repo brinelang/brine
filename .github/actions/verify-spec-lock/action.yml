@@ -1,0 +1,133 @@
+name: Verify Brine Spec Lock
+description: Enforce cryptographic RULES.br / brine.lock integrity, owner approval, and block unapproved agent spec modifications in CI.
+
+inputs:
+  brine-bin:
+    description: Path to the brine executable
+    required: false
+    default: brine
+  project-dir:
+    description: Path to the Brine project root containing brine.lock and RULES.br
+    required: false
+    default: "."
+  base-ref:
+    description: Base git ref to compare pull requests against (defaults to github.base_ref on pull_request; requires checkout fetch-depth 0)
+    required: false
+    default: ""
+  allow-spec-change:
+    description: Set to 'true' only when a human spec owner explicitly approved a spec update (e.g. via CODEOWNERS / PR label)
+    required: false
+    default: "false"
+  run-spec-diff:
+    description: Also run `brine spec-diff` against base-ref to catch contract weakening
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Verify cryptographic brine.lock integrity
+      shell: bash
+      env:
+        BRINE_BIN: ${{ inputs.brine-bin }}
+        PROJECT_DIR: ${{ inputs.project-dir }}
+      run: |
+        set -euo pipefail
+        "$BRINE_BIN" verify-lock "$PROJECT_DIR" --json
+
+    - name: Verify RULES.br proofs and explicit RULES.lock owner approval
+      shell: bash
+      env:
+        BRINE_BIN: ${{ inputs.brine-bin }}
+        PROJECT_DIR: ${{ inputs.project-dir }}
+      run: |
+        set -euo pipefail
+        if [ -f "$PROJECT_DIR/RULES.br" ]; then
+          if [ ! -f "$PROJECT_DIR/RULES.lock" ]; then
+            echo "::error::Missing $PROJECT_DIR/RULES.lock: a human spec owner must run \`brine rules approve\` and commit RULES.lock."
+            exit 1
+          fi
+          OUT=$(CI=true "$BRINE_BIN" rules "$PROJECT_DIR" --json)
+          printf '%s\n' "$OUT"
+          RULES_JSON="$OUT" python3 - <<'PY'
+          import json, os, sys
+          lines = [l.strip() for l in os.environ.get("RULES_JSON", "").splitlines() if l.strip().startswith("{")]
+          if not lines:
+              sys.exit("error: brine rules --json emitted no JSON summary")
+          obj = json.loads(lines[-1])
+          if not obj.get("done") or not obj.get("locked"):
+              sys.exit(f"error: RULES.br not proven and locked (done={obj.get('done')}, locked={obj.get('locked')})")
+          if obj.get("removed"):
+              sys.exit(f"error: approved rules removed: {obj['removed']}")
+          for r in obj.get("rules", []):
+              if r.get("approval") != "approved":
+                  sys.exit(f"error: rule {r.get('name')!r} is not approved (approval={r.get('approval')!r})")
+          for v in obj.get("vocabulary", []):
+              if v.get("approval") != "approved":
+                  sys.exit(f"error: vocabulary {v.get('file')!r} is not approved (approval={v.get('approval')!r})")
+          PY
+        fi
+
+    - name: Guard against unapproved PR spec changes
+      shell: bash
+      env:
+        BRINE_BIN: ${{ inputs.brine-bin }}
+        PROJECT_DIR: ${{ inputs.project-dir }}
+        EVENT_NAME: ${{ github.event_name }}
+        INPUT_BASE_REF: ${{ inputs.base-ref }}
+        PR_BASE_REF: ${{ github.base_ref }}
+        ALLOW_SPEC_CHANGE: ${{ inputs.allow-spec-change }}
+        RUN_SPEC_DIFF: ${{ inputs.run-spec-diff }}
+      run: |
+        set -euo pipefail
+        BASE="$INPUT_BASE_REF"
+        if [ -z "$BASE" ] && [ "$EVENT_NAME" = "pull_request" ]; then
+          BASE="$PR_BASE_REF"
+        fi
+        if [ -z "$BASE" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "::error::pull_request event has no base-ref; cannot verify spec changes."
+            exit 1
+          fi
+          exit 0
+        fi
+        case "$BASE" in
+          -*|*" "*|*"	"*|*".."*)
+            echo "::error::Invalid base-ref value: '$BASE'"
+            exit 1
+            ;;
+        esac
+        if git rev-parse --verify --quiet "refs/remotes/origin/$BASE^{commit}" >/dev/null; then
+          DIFF_BASE="origin/$BASE"
+        elif git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
+          DIFF_BASE="$BASE"
+        else
+          echo "::error::Base ref '$BASE' cannot be resolved. Use actions/checkout with fetch-depth: 0."
+          exit 1
+        fi
+        RANGE="${DIFF_BASE}...HEAD"
+
+        PREFIX="${PROJECT_DIR#./}"
+        if [ "$PREFIX" = "." ] || [ -z "$PREFIX" ]; then
+          P_RULES="RULES.br"
+          P_VOCAB="rules"
+          P_RLOCK="RULES.lock"
+          P_BLOCK="brine.lock"
+        else
+          P_RULES="$PREFIX/RULES.br"
+          P_VOCAB="$PREFIX/rules"
+          P_RLOCK="$PREFIX/RULES.lock"
+          P_BLOCK="$PREFIX/brine.lock"
+        fi
+
+        CHANGED=$(git diff --name-only --no-renames "$RANGE" -- "$P_RULES" "$P_VOCAB" "$P_RLOCK" "$P_BLOCK")
+        if [ -n "$CHANGED" ] && [ "$ALLOW_SPEC_CHANGE" != "true" ]; then
+          echo "::error::Locked specification files were modified without explicit human owner approval:"
+          printf '%s\n' "$CHANGED"
+          echo "Require CODEOWNERS review or re-run with allow-spec-change: true after human spec review."
+          exit 1
+        fi
+
+        if [ "$RUN_SPEC_DIFF" = "true" ]; then
+          "$BRINE_BIN" spec-diff "$PROJECT_DIR" --base "$DIFF_BASE" --json
+        fi
