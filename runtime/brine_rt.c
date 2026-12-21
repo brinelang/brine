@@ -451,31 +451,55 @@ static void br_panic_claim(void) {
 }
 
 #ifdef BRINE_LIB
+#if !defined(__wasm__)
 BR_TLS jmp_buf brine_lib_jmp;
+#endif
 BR_TLS int brine_lib_armed = 0;
 static BR_TLS char br_lib_err[1024];
+static BR_TLS int64_t br_lib_err_len = 0;
 
-void brine_lib_clear_err(void) { br_lib_err[0] = '\0'; }
+void brine_lib_clear_err(void) {
+    br_lib_err[0] = '\0';
+    br_lib_err_len = 0;
+}
 
 void brine_lib_set_err(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(br_lib_err, sizeof br_lib_err, fmt, ap);
+    int n = vsnprintf(br_lib_err, sizeof br_lib_err, fmt, ap);
     va_end(ap);
+    if (n <= 0) {
+        br_lib_err[0] = '\0';
+        br_lib_err_len = 0;
+    } else if ((size_t)n >= sizeof br_lib_err) {
+        br_lib_err_len = (int64_t)(sizeof br_lib_err - 1);
+    } else {
+        br_lib_err_len = (int64_t)n;
+    }
 }
 
 void brine_lib_set_err_n(const char *s, int64_t len) {
     if (!s || len <= 0) {
         br_lib_err[0] = '\0';
+        br_lib_err_len = 0;
         return;
     }
     size_t n = (size_t)len;
     if (n >= sizeof br_lib_err) n = sizeof br_lib_err - 1;
     memcpy(br_lib_err, s, n);
     br_lib_err[n] = '\0';
+    br_lib_err_len = (int64_t)n;
 }
 
 BRINE_EXPORT const char *brine_lib_last_error(void) { return br_lib_err; }
+
+BRINE_EXPORT int64_t brine_lib_last_error_len(void) { return br_lib_err_len; }
+
+BRINE_EXPORT void *brine_lib_alloc(int64_t n) {
+    if (n < 0 || (uint64_t)n > (uint64_t)SIZE_MAX) return NULL;
+    if (n == 0) return malloc(1);
+    return malloc((size_t)n);
+}
 
 BRINE_EXPORT void brine_lib_free(void *p) { free(p); }
 #endif
@@ -523,7 +547,7 @@ static const char *br_help(const char *msg) {
 
 /* A panic with a line of help (NULL for none). */
 static BR_NORETURN void br_panic_help(const char *loc, const char *msg, const char *help) {
-#ifdef BRINE_LIB
+#if defined(BRINE_LIB) && !defined(__wasm__)
     if (brine_lib_armed) {
         brine_lib_set_err("%s (%s)", msg ? msg : "panic", loc ? loc : "<lib>");
         brine_lib_armed = 0;
@@ -575,7 +599,7 @@ static BR_NORETURN void br_panicf(const char *loc, const char *fmt, ...) {
  * overflowed), at loc when the program's call says where. It allocates
  * nothing: the heap may be exhausted. */
 static BR_NORETURN void br_oom(int64_t n, const char *loc) {
-#ifdef BRINE_LIB
+#if defined(BRINE_LIB) && !defined(__wasm__)
     if (brine_lib_armed) {
         brine_lib_set_err("out of memory (%s)", loc ? loc : "<lib>");
         brine_lib_armed = 0;
@@ -760,7 +784,7 @@ static void br_exit_record(int64_t code, bool panicked);
 #endif
 #ifndef BRINE_RT_BR /* runtime/rt.br has these */
 void brine_exit(int64_t code) {
-#ifdef BRINE_LIB
+#if defined(BRINE_LIB) && !defined(__wasm__)
     if (brine_lib_armed) {
         brine_lib_set_err("brine library called exit(%lld)", (long long)code);
         brine_lib_armed = 0;
@@ -3168,6 +3192,11 @@ typedef struct br_job {
     int64_t lo, n, k;
     int64_t next;
     uint64_t id;
+#ifdef BRINE_LIB
+    int trap_panics;
+    int panicked;
+    char panic_err[512];
+#endif
 } br_job;
 
 /* The running job is published in `cur` (and its number in `ids`); a worker
@@ -3246,6 +3275,18 @@ static void br_spin_while_eq(uint64_t *p, uint64_t v) {
 }
 
 static void br_run_chunks(br_job *j) {
+#if defined(BRINE_LIB) && !defined(__wasm__)
+    if (j->trap_panics) {
+        if (setjmp(brine_lib_jmp) != 0) {
+            if (__atomic_exchange_n(&j->panicked, 1, __ATOMIC_SEQ_CST) == 0) {
+                snprintf(j->panic_err, sizeof(j->panic_err), "%s", br_lib_err);
+            }
+            __atomic_store_n(&j->next, j->k, __ATOMIC_SEQ_CST);
+            return;
+        }
+        brine_lib_armed = 1;
+    }
+#endif
     int64_t base = j->n / j->k, rem = j->n % j->k;
     for (;;) {
         int64_t c = __atomic_fetch_add(&j->next, 1, __ATOMIC_SEQ_CST);
@@ -3254,6 +3295,9 @@ static void br_run_chunks(br_job *j) {
         int64_t b = a + base + (c < rem ? 1 : 0);
         j->fn(j->ctx, c, j->lo + a, j->lo + b);
     }
+#if defined(BRINE_LIB) && !defined(__wasm__)
+    if (j->trap_panics) brine_lib_armed = 0;
+#endif
 }
 
 static void br_worker(void *arg) {
@@ -3289,10 +3333,23 @@ void brine_par_run(int64_t lo, int64_t hi, int64_t nchunks, brine_chunk_fn fn, v
     job.n = hi - lo;
     job.k = nchunks;
     job.next = 0;
+#ifdef BRINE_LIB
+    job.trap_panics = 0;
+    job.panicked = 0;
+    job.panic_err[0] = '\0';
+#endif
     if (nchunks == 1 || br_in_par_get() || br_threads() <= 1 || !br_trylock(&br_pool.job_lock)) {
         br_run_chunks(&job);
         return;
     }
+#if defined(BRINE_LIB) && !defined(__wasm__)
+    jmp_buf saved_jmp;
+    int saved_armed = brine_lib_armed;
+    if (saved_armed) {
+        memcpy(&saved_jmp, &brine_lib_jmp, sizeof(jmp_buf));
+        job.trap_panics = 1;
+    }
+#endif
     /* (before the workers can see the job, after they are done below) */
     __atomic_add_fetch(&brine_mt, 1, __ATOMIC_SEQ_CST);
     if (!br_pool.started) {
@@ -3322,6 +3379,17 @@ void brine_par_run(int64_t lo, int64_t hi, int64_t nchunks, brine_chunk_fn fn, v
     }
     __atomic_sub_fetch(&brine_mt, 1, __ATOMIC_SEQ_CST);
     br_unlock(&br_pool.job_lock);
+#if defined(BRINE_LIB) && !defined(__wasm__)
+    if (saved_armed) {
+        memcpy(&brine_lib_jmp, &saved_jmp, sizeof(jmp_buf));
+        brine_lib_armed = saved_armed;
+        if (job.panicked) {
+            brine_lib_set_err("%s", job.panic_err[0] ? job.panic_err : "panic in parallel worker");
+            brine_lib_armed = 0;
+            longjmp(brine_lib_jmp, 1);
+        }
+    }
+#endif
 }
 #endif
 
@@ -3342,19 +3410,60 @@ void brine_first_found(int64_t *stop, int64_t chunk) {
 #endif
 
 #ifndef BRINE_RT_BR
+#ifdef BRINE_LIB
+typedef struct {
+    int trap_panics;
+    int panicked;
+    char panic_err[512];
+} br_task_group;
+#endif
+
 typedef struct {
     brine_task_fn fn;
     void *ctx;
     int64_t idx;
+#ifdef BRINE_LIB
+    br_task_group *grp;
+#endif
 } br_task;
 
-static void br_task_main(void *p) {
-    br_task *t = (br_task *)p;
+static void br_task_run(br_task *t) {
+#if defined(BRINE_LIB) && !defined(__wasm__)
+    br_task_group *g = t->grp;
+    if (g && g->trap_panics) {
+        if (setjmp(brine_lib_jmp) != 0) {
+            if (__atomic_exchange_n(&g->panicked, 1, __ATOMIC_SEQ_CST) == 0) {
+                snprintf(g->panic_err, sizeof(g->panic_err), "%s", br_lib_err);
+            }
+            return;
+        }
+        brine_lib_armed = 1;
+    }
+#endif
     t->fn(t->ctx, t->idx);
+#if defined(BRINE_LIB) && !defined(__wasm__)
+    if (g && g->trap_panics) brine_lib_armed = 0;
+#endif
+}
+
+static void br_task_main(void *p) {
+    br_task_run((br_task *)p);
 }
 
 void brine_par_tasks(int64_t k, brine_task_fn fn, void *ctx) {
     br_threads();
+#if defined(BRINE_LIB) && !defined(__wasm__)
+    br_task_group grp;
+    grp.trap_panics = 0;
+    grp.panicked = 0;
+    grp.panic_err[0] = '\0';
+    jmp_buf saved_jmp;
+    int saved_armed = brine_lib_armed;
+    if (saved_armed) {
+        memcpy(&saved_jmp, &brine_lib_jmp, sizeof(jmp_buf));
+        grp.trap_panics = 1;
+    }
+#endif
     br_task *tasks = (br_task *)brine_alloc(k * (int64_t)sizeof(br_task));
     br_thread *ths = (br_thread *)brine_alloc(k * (int64_t)sizeof(br_thread));
     char *spawned = (char *)brine_alloc(k);
@@ -3362,6 +3471,9 @@ void brine_par_tasks(int64_t k, brine_task_fn fn, void *ctx) {
         tasks[i].fn = fn;
         tasks[i].ctx = ctx;
         tasks[i].idx = i;
+#if defined(BRINE_LIB) && !defined(__wasm__)
+        tasks[i].grp = &grp;
+#endif
         spawned[i] = 0;
     }
     __atomic_add_fetch(&brine_mt, 1, __ATOMIC_SEQ_CST);
@@ -3377,7 +3489,7 @@ void brine_par_tasks(int64_t k, brine_task_fn fn, void *ctx) {
         }
     }
     for (int64_t i = 0; i < k; i++)
-        if (!spawned[i]) fn(ctx, i);
+        if (!spawned[i]) br_task_run(&tasks[i]);
     for (int64_t i = 0; i < k; i++)
         if (spawned[i]) {
             br_thread_join(ths[i]);
@@ -3387,6 +3499,17 @@ void brine_par_tasks(int64_t k, brine_task_fn fn, void *ctx) {
     free(tasks);
     free(ths);
     free(spawned);
+#if defined(BRINE_LIB) && !defined(__wasm__)
+    if (saved_armed) {
+        memcpy(&brine_lib_jmp, &saved_jmp, sizeof(jmp_buf));
+        brine_lib_armed = saved_armed;
+        if (grp.panicked) {
+            brine_lib_set_err("%s", grp.panic_err[0] ? grp.panic_err : "panic in parallel task");
+            brine_lib_armed = 0;
+            longjmp(brine_lib_jmp, 1);
+        }
+    }
+#endif
 }
 #endif
 

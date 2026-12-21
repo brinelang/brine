@@ -58,12 +58,10 @@ characters. A body explains why, when that isn't obvious.
 
 ## Versions: Semantic Versioning
 The version is set in one place: `VERSION` in `compiler/driver.br`.
-- We are in 0.x: the language is not stable yet. A release with new features or
-  breaking changes bumps the minor version (0.1.0 → 0.2.0); a release with only
-  fixes bumps the patch version (0.2.0 → 0.2.1).
-- Move one step at a time. 1.0.0 means a stable language and ABI; there is a lot to
-  do before then (see the roadmap in `docs/DESIGN.md`), so never jump ahead, and
-  only the maintainer decides when 1.0 happens.
+- Brine follows Semantic Versioning 2.0.0 (`docs/STABILITY.md` defines the frozen
+  v1.x stability surface): breaking changes require a major bump, backward-compatible
+  features bump the minor version (`1.0.0` → `1.1.0`), and bug fixes bump the patch
+  version (`1.0.0` → `1.0.1`).
 - Releases are their own commit, `chore(release): X.Y.Z`: bump `VERSION`, add the
   release notes to `CHANGELOG.md` (from the commit messages since the last release),
   Once it is merged, tag the merge commit `vX.Y.Z` and
