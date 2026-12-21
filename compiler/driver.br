@@ -894,6 +894,34 @@ fn runs_ok(cmd: [str]) -> bool:
         case Err(_):
             return false
 
+fn tool_exists(cmd: str) -> bool:
+    match os.spawn([cmd], {}, true, false):
+        case Ok(p):
+            os.wait(p)
+            return true
+        case Err(_):
+            return false
+
+fn find_ar() -> Option[str]:
+    for var_name in ["BRINE_AR", "AR"]:
+        match getenv(var_name):
+            case Some(v):
+                if v.strip() != "":
+                    return Some(v)
+            case None:
+                pass
+    for cand in ["ar", "llvm-ar"]:
+        if tool_exists(cand):
+            return Some(cand)
+    return None
+
+fn no_ar_diag() -> Diag:
+    return (
+        diag.error("E0702", "no static library archiver (`ar`) found")
+        .note("`--static` packs compiled object files into a `.a` archive with `ar`")
+        .with_help("install binutils / llvm-ar, or set BRINE_AR to your archiver")
+    )
+
 fn find_cc() -> Option[str]:
     for var_name in ["BRINE_CC", "CC"]:
         match getenv(var_name):
@@ -1013,13 +1041,18 @@ fn out_file(stem: str, plat: Platform) -> str:
                 return stem + ".dll"
             return "lib" + stem + lib_ext()
 
-# Stem path (directory + module name) for `.h` and `.py` bindings next to a shared library.
+fn out_file_lib(stem: str, is_static: bool) -> str:
+    if is_static:
+        return "lib" + stem + ".a"
+    return out_file(stem, Platform.Lib)
+
+# Stem path (directory + module name) for `.h`, `.py`, `.rs`, `.ts` bindings next to a library.
 fn lib_binding_base(lib_path: str) -> (str, str):
     let n = project.file_name(lib_path).unwrap_or("")
     let dir_prefix = lib_path[:len(lib_path) - len(n)]
     var stem = file_stem(lib_path)
     if (
-        (lib_path.ends_with(".so") or lib_path.ends_with(".dylib"))
+        (lib_path.ends_with(".so") or lib_path.ends_with(".dylib") or lib_path.ends_with(".a"))
         and stem.starts_with("lib")
         and len(stem) > 3
     ):
@@ -1324,15 +1357,23 @@ fn cpu_levels(profile: Profile, plat: Platform, units: int) -> [[str]]:
         ["-DBRINE_MAIN=brine_main_v4", "-march=x86-64-v4"]
     ]
 
-# Compile generated code to an executable. `dir` is a cache directory for
+# Compile generated code to an executable or library. `dir` is a cache directory for
 # intermediate files. Returns Ok(true) if the C compiler actually ran.
-fn compile(code: Code, dest: str, dir: str, profile: Profile, plat: Platform) -> Result[bool, Diag]:
+fn compile(
+    code: Code,
+    dest: str,
+    dir: str,
+    profile: Profile,
+    plat: Platform,
+    is_static: bool,
+    wasm_exports: [str]
+) -> Result[bool, Diag]:
     match code:
         case Code.Native(o):
             return link_native(o, dest)
         case _:
             pass
-    match compile_levels(code, dest, dir, profile, plat, true):
+    match compile_levels(code, dest, dir, profile, plat, is_static, wasm_exports, true):
         case Ok(ran):
             return Ok(ran)
         case Err(d):
@@ -1340,7 +1381,7 @@ fn compile(code: Code, dest: str, dir: str, profile: Profile, plat: Platform) ->
             # still makes a plain build
             if len(cpu_levels(profile, plat, 1)) == 0:
                 return Err(d)
-            match compile_levels(code, dest, dir, profile, plat, false):
+            match compile_levels(code, dest, dir, profile, plat, is_static, wasm_exports, false):
                 case Ok(ran):
                     return Ok(ran)
                 case Err(_):
@@ -1352,9 +1393,13 @@ fn compile_levels(
     dir: str,
     profile: Profile,
     plat: Platform,
+    static_lib: bool,
+    wasm_exports: [str],
     levels: bool
 ) -> Result[bool, Diag]:
     var cc = ""
+    let is_static = plat == Platform.Lib and static_lib
+    let is_wasm_lib = plat == Platform.Wasm and len(wasm_exports) > 0
     # no fused multiply-adds: a*b+c rounds twice everywhere, so floats come out
     # the same on every CPU and target (clang fuses by default)
     var flags = ["-std=c11", "-fno-strict-aliasing", "-ffp-contract=off", "-w"]
@@ -1375,6 +1420,11 @@ fn compile_levels(
         # stack (the shadow stack in linear memory; the Node runner gives
         # WebAssembly's own a big one)
         libs = ["-Wl,-z,stack-size=8388608"]
+        if is_wasm_lib:
+            flags.push("-DBRINE_LIB")
+            libs.push("-mexec-model=reactor")
+            for sym in wasm_exports:
+                libs.push("-Wl,--export=" + sym)
         # wasi-sdk's C library carries DWARF: without this, 85% of a small module
         if profile != Profile.Debug:
             libs.push("-Wl,--strip-debug")
@@ -1430,12 +1480,27 @@ fn compile_levels(
                 hashes.push(hex16(fnv(u + ukey + " ".join(extra))))
         case Code.Native(_):
             panic("compile links native objects itself")
-    let prog_hash = fnv(" ".join(hashes) + rt_obj)
+    let mode_tag = (
+        "static"
+        if is_static
+        else ("wasm-lib:" + ",".join(wasm_exports) if is_wasm_lib else "default")
+    )
+    let prog_hash = fnv(" ".join(hashes) + "|" + rt_obj + "|" + mode_tag)
     let stamp = stamp_path(out_exe, dir)
-    if file_exists(out_exe):
+    let win_implib = (
+        lib_binding_base(out_exe).0 + ".lib"
+        if (plat == Platform.Lib and not is_static and project.is_windows())
+        else ""
+    )
+    if file_exists(out_exe) and (win_implib == "" or file_exists(win_implib)):
         match read_file(stamp):
             case Ok(st):
-                if st.strip() == f"{hex16(prog_hash)} {file_hash(out_exe)}":
+                let want_st = (
+                    f"{hex16(prog_hash)} {file_hash(out_exe)} {file_hash(win_implib)}"
+                    if win_implib != ""
+                    else f"{hex16(prog_hash)} {file_hash(out_exe)}"
+                )
+                if st.strip() == want_st:
                     if plat == Platform.Web:
                         web_files(dest)?
                     return Ok(false)
@@ -1497,28 +1562,52 @@ fn compile_levels(
     # (v091#3: they wrote one file together and ran it half-written)
     let tmp = tmp_beside(out_exe)
     let before = file_hash(out_exe) if file_exists(out_exe) else ""
-    var link = [cc]
+    var link: [str] = []
     var lib_def = ""
-    if plat.is_wasm():
-        link.push(flags[0])
-    elif plat == Platform.Lib:
-        let lib_name = project.file_name(out_exe).unwrap_or(out_exe)
-        link.push("-shared")
-        if project.is_windows():
-            if "clang" not in cc:
-                link.push("-static-libgcc")
-            # PE export table Name defaults to `-o`'s basename (the staged `.pid.*`
-            # filename) unless overridden via a module-definition file.
-            lib_def = f"{dir}/lib_{os.pid()}.def"
-            write_or_diag(lib_def, f"LIBRARY \"{lib_name}\"\n")?
-            link.push(lib_def)
-        elif os.name() == "macos":
-            link.push(f"-Wl,-install_name,@rpath/{lib_name}")
-        else:
-            link.push(f"-Wl,-soname,{lib_name}")
-    link.extend(objs)
-    link.extend([rt_obj, "-o", tmp])
-    link.extend(libs)
+    var tmp_implib = ""
+    if is_static:
+        var ar = ""
+        match find_ar():
+            case Some(x):
+                ar = x
+            case None:
+                return Err(no_ar_diag())
+        match os.remove_file(tmp):
+            case _:
+                pass
+        link = [ar, "rcs", tmp]
+        link.extend(objs)
+        link.push(rt_obj)
+    else:
+        link = [cc]
+        if plat.is_wasm():
+            link.push(flags[0])
+        elif plat == Platform.Lib:
+            let lib_name = project.file_name(out_exe).unwrap_or(out_exe)
+            link.push("-shared")
+            if project.is_windows():
+                tmp_implib = tmp_beside(win_implib)
+                if "clang" not in cc:
+                    link.push("-static-libgcc")
+                    link.push("-Wl,--out-implib," + tmp_implib)
+                else:
+                    let cver = cc_version(cc).unwrap_or("").lower()
+                    if "msvc" in cver:
+                        link.push("-Wl,/IMPLIB:" + tmp_implib)
+                    else:
+                        link.push("-Wl,--out-implib," + tmp_implib)
+                # PE export table Name defaults to `-o`'s basename (the staged `.pid.*`
+                # filename) unless overridden via a module-definition file.
+                lib_def = f"{dir}/lib_{os.pid()}.def"
+                write_or_diag(lib_def, f"LIBRARY \"{lib_name}\"\n")?
+                link.push(lib_def)
+            elif os.name() == "macos":
+                link.push(f"-Wl,-install_name,@rpath/{lib_name}")
+            else:
+                link.push(f"-Wl,-soname,{lib_name}")
+        link.extend(objs)
+        link.extend([rt_obj, "-o", tmp])
+        link.extend(libs)
     var inputs = objs
     inputs.push(rt_obj)
     var tries = 0
@@ -1544,15 +1633,26 @@ fn compile_levels(
         match os.remove_file(tmp):
             case _:
                 pass
+        if tmp_implib != "":
+            match os.remove_file(tmp_implib):
+                case _:
+                    pass
         let bad = unreadable_input(failed, inputs)
         if bad != "":
             return Err(cache_file_diag(bad, failed, dir))
         return Err(cc_failed("linking the program failed", failed, out_exe))
     place(tmp, out_exe, Some(before))?
+    if tmp_implib != "" and file_exists(tmp_implib):
+        place(tmp_implib, win_implib, None)?
     phase_time(t, "link")
     if plat == Platform.Web:
         web_files(dest)?
-    match write_file(stamp, f"{hex16(prog_hash)} {file_hash(out_exe)}"):
+    let st_line = (
+        f"{hex16(prog_hash)} {file_hash(out_exe)} {file_hash(win_implib)}"
+        if win_implib != ""
+        else f"{hex16(prog_hash)} {file_hash(out_exe)}"
+    )
+    match write_file(stamp, st_line):
         case _:
             pass
     return Ok(true)
@@ -1996,9 +2096,10 @@ fn lowered(
     tests: bool,
     profile: Profile,
     plat: Platform,
-    native: bool
+    native: bool,
+    wasm_lib: bool
 ) -> lower.Lowered:
-    let is_lib = plat == Platform.Lib
+    let is_lib = plat == Platform.Lib or wasm_lib
     return lower.lower(
         fe.prog.unwrap(),
         fe.info.unwrap(),
@@ -2060,6 +2161,17 @@ fn covered_rules(fe: Frontend) -> [str]:
         case None:
             return []
 
+fn has_main(fe: Frontend) -> bool:
+    match fe.prog:
+        case Some(prog):
+            let m = prog.modules[prog.main_module]
+            for f in m.fns:
+                if f.name == "main" and f.method_of.is_none():
+                    return true
+            return false
+        case None:
+            return false
+
 fn has_exports(fe: Frontend) -> bool:
     match (fe.prog, fe.info):
         case (Some(prog), Some(info)):
@@ -2067,16 +2179,68 @@ fn has_exports(fe: Frontend) -> bool:
         case _:
             return false
 
-fn emit_lib_bindings(fe: Frontend, out_lib: str) -> Result[(str, str), Diag]:
+fn wasm_export_symbols(fe: Frontend) -> [str]:
+    let info = fe.info.unwrap()
+    let items = libgen.collect(fe.prog.unwrap(), info, covered_rules(fe))
+    return libgen.wasm_export_symbols(items)
+
+struct LibArtifacts:
+    header: Option[str]
+    python: Option[str]
+    rust: Option[str]
+    ts: Option[str]
+
+fn emit_lib_bindings(
+    fe: Frontend,
+    out_lib: str,
+    is_static: bool,
+    emit_rust: bool,
+    emit_ts: bool
+) -> Result[LibArtifacts, Diag]:
     let info = fe.info.unwrap()
     let items = libgen.collect(fe.prog.unwrap(), info, covered_rules(fe))
     let (base, name) = lib_binding_base(out_lib)
     let shared_name = project.file_name(out_lib).unwrap_or(out_lib)
     let h_path = base + ".h"
-    let py_path = base + ".py"
     write_or_diag(h_path, libgen.emit_header(name, items, info, fe.sm))?
-    write_or_diag(py_path, libgen.emit_python(name, shared_name, items, info, fe.sm))?
-    return Ok((h_path, py_path))
+    var py_out: Option[str] = None
+    if not is_static:
+        let py_path = base + ".py"
+        write_or_diag(py_path, libgen.emit_python(name, shared_name, items, info, fe.sm))?
+        py_out = Some(py_path)
+    var rs_out: Option[str] = None
+    if emit_rust:
+        let rs_path = base + ".rs"
+        write_or_diag(rs_path, libgen.emit_rust(name, items, info, fe.sm))?
+        rs_out = Some(rs_path)
+    var ts_out: Option[str] = None
+    if emit_ts and not is_static:
+        let ts_path = base + ".ts"
+        write_or_diag(ts_path, libgen.emit_ts_ffi(name, shared_name, items, info, fe.sm))?
+        ts_out = Some(ts_path)
+    return Ok(LibArtifacts(header=Some(h_path), python=py_out, rust=rs_out, ts=ts_out))
+
+fn emit_wasm_bindings(
+    fe: Frontend,
+    out_wasm: str,
+    emit_header: bool,
+    emit_ts: bool
+) -> Result[LibArtifacts, Diag]:
+    let info = fe.info.unwrap()
+    let items = libgen.collect(fe.prog.unwrap(), info, covered_rules(fe))
+    let (base, name) = lib_binding_base(out_wasm)
+    let wasm_name = project.file_name(out_wasm).unwrap_or(out_wasm)
+    var h_out: Option[str] = None
+    if emit_header:
+        let h_path = base + ".h"
+        write_or_diag(h_path, libgen.emit_header(name, items, info, fe.sm))?
+        h_out = Some(h_path)
+    var ts_out: Option[str] = None
+    if emit_ts:
+        let ts_path = base + ".ts"
+        write_or_diag(ts_path, libgen.emit_ts_wasm(name, wasm_name, items, info, fe.sm))?
+        ts_out = Some(ts_path)
+    return Ok(LibArtifacts(header=h_out, python=None, rust=None, ts=ts_out))
 
 # The program as a native object; a debug build's carries DWARF for `src`.
 fn native_obj(m: ir.Module, profile: Profile, win: bool, arm: bool, src: str) -> ObjFile:
@@ -2088,13 +2252,14 @@ fn native_obj(m: ir.Module, profile: Profile, win: bool, arm: bool, src: str) ->
         return x64.emit_obj_debug(m, win, src, os.cwd(), prod)
     return x64.emit_obj(m, win, profile == Profile.Release)
 
-fn gen_code(fe: Frontend, profile: Profile, tests: bool, plat: Platform) -> Code:
+fn gen_code(fe: Frontend, profile: Profile, tests: bool, plat: Platform, wasm_lib: bool) -> Code:
     var t = clock()
-    let native = use_native(profile) and not plat.is_wasm() and plat != Platform.Lib
-    let l = lowered(fe, tests, profile, plat, native)
+    let is_lib = plat == Platform.Lib or wasm_lib
+    let native = use_native(profile) and not plat.is_wasm() and not is_lib
+    let l = lowered(fe, tests, profile, plat, native, wasm_lib)
     t = phase_time(t, "lower")
     verify_ir(l.m)
-    if plat == Platform.Lib:
+    if is_lib:
         let info = fe.info.unwrap()
         let items = libgen.collect(fe.prog.unwrap(), info, covered_rules(fe))
         let unit = ir_c.emit_c(l) + libgen.emit_wrappers_c(items, info, fe.sm)
@@ -2127,15 +2292,16 @@ fn verify_ir(m: ir.Module):
 # The program's IR as text (`brine emit-ir`); with `opt`, after the IR
 # optimizations the native backend runs.
 fn gen_ir(fe: Frontend, profile: Profile, tests: bool, plat: Platform, opt: bool) -> str:
-    let l = lowered(fe, tests, profile, plat, use_native(profile) and not plat.is_wasm())
+    let l = lowered(fe, tests, profile, plat, use_native(profile) and not plat.is_wasm(), false)
     if not opt:
         return ir.dump(l.m)
     return ir.dump(x64.optimized(l.m, profile == Profile.Release))
 
 # The program as one C file (`brine emit-c`).
-fn gen_c(fe: Frontend, profile: Profile, tests: bool, plat: Platform) -> str:
-    let l = lowered(fe, tests, profile, plat, false)
-    if plat == Platform.Lib:
+fn gen_c(fe: Frontend, profile: Profile, tests: bool, plat: Platform, wasm_lib: bool) -> str:
+    let is_lib = plat == Platform.Lib or wasm_lib
+    let l = lowered(fe, tests, profile, plat, false, wasm_lib)
+    if is_lib:
         let info = fe.info.unwrap()
         let items = libgen.collect(fe.prog.unwrap(), info, covered_rules(fe))
         return ir_c.emit_c(l) + libgen.emit_wrappers_c(items, info, fe.sm)

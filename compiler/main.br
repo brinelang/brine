@@ -41,9 +41,13 @@ fn help_text() -> str:
             "      --threads <n>       worker threads for `par` (default: all cores)",
             "      --ranks <n>         run <n> cooperating processes (the `world` module)",
             "      --target wasm       build WebAssembly and run it with Node.js",
-            "  build [file]          Build a native executable or shared library",
+            "  build [file]          Build a native executable, library, or WebAssembly module",
             "      --release | --debug   optimization profile (default: dev)",
             "      --lib                 build a shared library (.dll/.so/.dylib) + .h + .py",
+            "      --static              with --lib, build a static library archive (.a)",
+            "      --emit-c-header       emit a C11 header (.h) for exported functions",
+            "      --emit-rust           with --lib, emit safe Rust FFI bindings (.rs)",
+            "      --emit-ts             with --lib or --target wasm, emit TypeScript bindings (.ts)",
             "      -o <path>             output path",
             "      --emit-c              also write the generated C next to the output",
             "      --target <t>          host (default), lib, wasm (a .wasm module) or web (a page)",
@@ -126,11 +130,16 @@ fn usage(cmd: str) -> Option[str]:
         ls = [
             "Usage: brine build [file | folder] [options]",
             "",
-            "Build an executable or verified shared library (default: the current project).",
+            "Build an executable, verified static/shared library, or WebAssembly module",
+            "(default: the current project).",
             "",
             "Options:",
             "  --release | --debug   optimization profile (default: dev)",
             "  --lib                 build a shared library (.dll/.so/.dylib) + C header + Python module",
+            "  --static              with --lib, build a static library archive (.a) + C header",
+            "  --emit-c-header       emit a C11 header (.h) for exported functions",
+            "  --emit-rust           with --lib, emit safe Rust FFI bindings (.rs)",
+            "  --emit-ts             with --lib or --target wasm, emit typed TypeScript bindings (.ts)",
             "  -o <path>             output path",
             "  --emit-c              also write the generated C next to the output",
             "  --target <t>          host (default), lib, wasm (a .wasm module) or web (a page)",
@@ -776,7 +785,7 @@ fn profile_of(a: Args) -> Profile:
         return Profile.Debug
     return Profile.Dev
 
-# `--target host|lib|wasm|web` (default: host), or `--lib`.
+# `--target host|lib|wasm|web` (default: host), or `--lib` / `--static`.
 fn platform_of(a: Args) -> Result[Platform, str]:
     match a.val("--target"):
         case Some(v):
@@ -784,11 +793,13 @@ fn platform_of(a: Args) -> Result[Platform, str]:
                 case Some(p):
                     if a.has("--lib") and p != Platform.Lib:
                         return Err("cannot combine `--lib` with `--target " + v + "`")
+                    if a.has("--static") and p != Platform.Lib:
+                        return Err("cannot combine `--static` with `--target " + v + "`")
                     return Ok(p)
                 case None:
                     return Err(f"unknown target `{v}` (use host, lib, wasm or web)")
         case None:
-            if a.has("--lib"):
+            if a.has("--lib") or a.has("--static"):
                 return Ok(Platform.Lib)
             return Ok(Platform.Host)
 
@@ -817,6 +828,24 @@ fn proof_cache_dir(t: Target, a: Args) -> str:
         return ""
     return t.cache_dir()
 
+struct EmitOpts:
+    emit_c: bool
+    emit_header: bool
+    emit_rust: bool
+    emit_ts: bool
+    is_static: bool
+    allow_wasm_lib: bool
+
+fn no_emit(emit_c: bool) -> EmitOpts:
+    return EmitOpts(
+        emit_c=emit_c,
+        emit_header=false,
+        emit_rust=false,
+        emit_ts=false,
+        is_static=false,
+        allow_wasm_lib=false
+    )
+
 fn build(
     g: G,
     t: Target,
@@ -828,14 +857,34 @@ fn build(
     max_errors: int,
     cache_dir: str
 ) -> Result[Option[str], str]:
+    match build_with(g, t, profile, tests, out, no_emit(emit_c), plat, max_errors, cache_dir)?:
+        case Some((exe, _)):
+            return Ok(Some(exe))
+        case None:
+            return Ok(None)
+
+fn build_with(
+    g: G,
+    t: Target,
+    profile: Profile,
+    tests: bool,
+    out: Option[str],
+    em: EmitOpts,
+    plat: Platform,
+    max_errors: int,
+    cache_dir: str
+) -> Result[Option[(str, Option[driver.LibArtifacts])], str]:
     let t0 = clock()
-    # the tests of a project are in all its files, as `check` sees them
+    # the tests of a project are in all its files, as `check` sees them;
+    # a `--target wasm` module built with `brine build` may be a WASI reactor library
+    let defer_wasm_main = not tests and plat == Platform.Wasm and em.allow_wasm_lib
+    let want_wasm_lib = plat == Platform.Wasm and not tests and (em.emit_ts or em.emit_header)
     let fe = driver.frontend_at(
         t.entry,
         FrontOpts(
             verify=true,
-            need_main=not tests and plat != Platform.Lib,
-            check_main=not tests and plat != Platform.Lib,
+            need_main=not tests and plat != Platform.Lib and not defer_wasm_main,
+            check_main=not tests and plat != Platform.Lib and not want_wasm_lib,
             typed=t.typed,
             proven=t.proven,
             strict_rules=driver.strict_rules(profile == Profile.Release),
@@ -848,27 +897,52 @@ fn build(
     g.diags(fe)
     if fe.has_errors():
         return Ok(None)
-    if plat == Platform.Lib and not driver.has_exports(fe):
+    let has_exp = driver.has_exports(fe)
+    let has_m = driver.has_main(fe)
+    let wasm_lib = (
+        plat == Platform.Wasm
+        and not tests
+        and em.allow_wasm_lib
+        and (em.emit_ts or em.emit_header or (has_exp and not has_m))
+    )
+    if (plat == Platform.Lib or want_wasm_lib) and not has_exp:
         let m = fe.prog.unwrap().modules[fe.prog.unwrap().main_module]
         let d = (
             diag.error("E0710", "library build has no `export fn` functions")
             .label(diag.Span(file=m.file, lo=0, hi=0), "add `export fn ...:` here")
             .with_help(
-                "mark top-level functions you want to expose to C and Python with `export fn`"
+                "mark top-level functions you want to expose to C, Python, Rust, or TypeScript/WASM with `export fn`"
+            )
+        )
+        g.diag_list([d], fe.sm)
+        return Ok(None)
+    if defer_wasm_main and not wasm_lib and not has_m:
+        let m = fe.prog.unwrap().modules[fe.prog.unwrap().main_module]
+        let d = (
+            diag.error("E0703", "this program has no `main` function")
+            .label(diag.Span(file=m.file, lo=0, hi=0), "add `fn main():` here")
+            .with_help(
+                "every program starts at `fn main():` in its main file (or add `export fn` for a WASM library)"
             )
         )
         g.diag_list([d], fe.sm)
         return Ok(None)
     rules_line(g, fe, t.entry)
-    let code = driver.gen_code(fe, profile, tests, plat)
+    let code = driver.gen_code(fe, profile, tests, plat, wasm_lib)
     let stem = t.name + "-tests" if tests else t.name
     var exe = ""
     match out:
         case Some(o):
             exe = o
         case None:
-            exe = project.join(t.out_dir(profile, plat), driver.out_file(stem, plat))
-    if emit_c:
+            let fname = (
+                driver.out_file_lib(stem, em.is_static)
+                if plat == Platform.Lib
+                else driver.out_file(stem, plat)
+            )
+            exe = project.join(t.out_dir(profile, plat), fname)
+    let is_static = plat == Platform.Lib and em.is_static
+    if em.emit_c:
         let cp = driver.with_extension(exe, "c")
         match project.parent(cp):
             case Some(d):
@@ -878,21 +952,31 @@ fn build(
                             pass
             case None:
                 pass
-        write_file(cp, driver.gen_c(fe, profile, tests, plat))?
+        write_file(cp, driver.gen_c(fe, profile, tests, plat, wasm_lib))?
         g.status("Wrote", display_path(cp))
     # its cache entries stay pinned until the caller has started the program
     # (`release`): a prune in between would delete it (v091#3)
     let cache = t.cache_dir()
     driver.cache_start(cache, exe)
-    let built = driver.compile(code, exe, cache, profile, plat)
+    let wasm_syms = driver.wasm_export_symbols(fe) if wasm_lib else []
+    let built = driver.compile(code, exe, cache, profile, plat, is_static, wasm_syms)
     if built.is_err():
         driver.cache_done(cache, exe)
     match built:
         case Ok(ran):
+            var arts: Option[driver.LibArtifacts] = None
             if plat == Platform.Lib:
-                match driver.emit_lib_bindings(fe, exe):
-                    case Ok(_):
-                        pass
+                match driver.emit_lib_bindings(fe, exe, is_static, em.emit_rust, em.emit_ts):
+                    case Ok(la):
+                        arts = Some(la)
+                    case Err(d):
+                        driver.cache_done(cache, exe)
+                        g.diag_list([d], fe.sm)
+                        return Ok(None)
+            elif wasm_lib and (em.emit_ts or em.emit_header):
+                match driver.emit_wasm_bindings(fe, exe, em.emit_header, em.emit_ts):
+                    case Ok(la):
+                        arts = Some(la)
                     case Err(d):
                         driver.cache_done(cache, exe)
                         g.diag_list([d], fe.sm)
@@ -912,7 +996,7 @@ fn build(
                     profile.name() if plat == Platform.Host else f"{profile.name()}, {plat.name()}"
                 )
                 g.status(verb, f"{what} [{kind}] in {clock() - t0:.2f}s")
-            return Ok(Some(exe))
+            return Ok(Some((exe, arts)))
         case Err(d):
             g.diag_list([d], fe.sm)
             return Ok(None)
@@ -963,8 +1047,12 @@ fn cmd_build(g: G, a: Args) -> Result[int, str]:
             "--release",
             "--debug",
             "--lib",
+            "--static",
             "-o",
             "--emit-c",
+            "--emit-c-header",
+            "--emit-rust",
+            "--emit-ts",
             "--typed",
             "--proven",
             "--target",
@@ -975,6 +1063,16 @@ fn cmd_build(g: G, a: Args) -> Result[int, str]:
     )?
     let max_errs = max_errors_of(a)?
     let plat = platform_of(a)?
+    let emit_header = a.has("--emit-c-header")
+    let emit_rust = a.has("--emit-rust")
+    let emit_ts = a.has("--emit-ts")
+    var is_static = a.has("--static")
+    if emit_header and plat != Platform.Lib and plat != Platform.Wasm:
+        return Err("`--emit-c-header` requires `--lib` or `--target wasm`")
+    if emit_rust and plat != Platform.Lib:
+        return Err("`--emit-rust` requires `--lib` or `--target lib`")
+    if emit_ts and plat != Platform.Lib and plat != Platform.Wasm:
+        return Err("`--emit-ts` requires `--lib` or `--target wasm`")
     let t = resolve(g, first_pos(a))?.typed_if(a)
     var out: Option[str] = None
     # `-o /dev/null` (Git Bash hands Windows programs `nul`): build, keep nothing
@@ -985,59 +1083,129 @@ fn cmd_build(g: G, a: Args) -> Result[int, str]:
             let n = project.file_name(p).unwrap_or("")
             if o.lower() in ["/dev/null", "nul", "nul:", "\\\\.\\nul"]:
                 discard = true
-            elif driver.file_stem(p) == n:
-                if project.is_windows() and plat == Platform.Host:
-                    p = p + ".exe"
-                elif plat == Platform.Lib:
-                    if not project.is_windows() and n.starts_with("lib") and len(n) > 3:
-                        p = p + driver.lib_ext()
-                    else:
-                        let dir_prefix = p[:len(p) - len(n)]
-                        p = dir_prefix + driver.out_file(n, plat)
+            else:
+                let has_ext = driver.file_stem(p) != n
+                if plat == Platform.Lib and p.lower().ends_with(".a"):
+                    is_static = true
+                if has_ext:
+                    let low = p.lower()
+                    if plat == Platform.Lib:
+                        if is_static and not low.ends_with(".a"):
+                            return Err(
+                                f"`--static` output `{p}` must end in `.a` (or omit the extension)"
+                            )
+                        if (
+                            low.ends_with(".h")
+                            or low.ends_with(".py")
+                            or low.ends_with(".rs")
+                            or low.ends_with(".ts")
+                            or low.ends_with(".lib")
+                        ):
+                            return Err(
+                                f"library output path `{p}` collides with a generated binding/import file; use `{driver.lib_binding_base(p).0}` or a library extension"
+                            )
+                    elif plat == Platform.Wasm:
+                        if low.ends_with(".h") or low.ends_with(".ts"):
+                            return Err(
+                                f"WebAssembly output path `{p}` collides with a generated binding file; use a `.wasm` path"
+                            )
+                else:
+                    if project.is_windows() and plat == Platform.Host:
+                        p = p + ".exe"
+                    elif plat == Platform.Lib:
+                        if is_static:
+                            if n.starts_with("lib") and len(n) > 3:
+                                p = p + ".a"
+                            else:
+                                let dir_prefix = p[:len(p) - len(n)]
+                                p = dir_prefix + driver.out_file_lib(n, true)
+                        elif not project.is_windows() and n.starts_with("lib") and len(n) > 3:
+                            p = p + driver.lib_ext()
+                        else:
+                            let dir_prefix = p[:len(p) - len(n)]
+                            p = dir_prefix + driver.out_file(n, plat)
             if not discard:
                 out = Some(p)
         case None:
             # single files build next to where you are, like a C compiler would
             if t.root.is_none():
-                out = Some(driver.out_file(t.name, plat))
-    match build(
-        g,
-        t,
-        profile_of(a),
-        false,
-        out,
-        a.has("--emit-c"),
-        plat,
-        max_errs,
-        proof_cache_dir(t, a)
-    )?:
-        case Some(exe):
+                if plat == Platform.Lib:
+                    out = Some(driver.out_file_lib(t.name, is_static))
+                else:
+                    out = Some(driver.out_file(t.name, plat))
+    if plat == Platform.Lib and is_static and emit_ts:
+        return Err(
+            "`--emit-ts` cannot be combined with `--static` (TypeScript/Bun FFI requires a shared library)"
+        )
+    let em = EmitOpts(
+        emit_c=a.has("--emit-c"),
+        emit_header=emit_header,
+        emit_rust=emit_rust,
+        emit_ts=emit_ts,
+        is_static=is_static,
+        allow_wasm_lib=true
+    )
+    match build_with(g, t, profile_of(a), false, out, em, plat, max_errs, proof_cache_dir(t, a))?:
+        case Some((exe, arts)):
             release(t, exe)
             if discard:
                 if g.json:
                     print("{\"built\":null}")
                 return Ok(0)
             if g.json:
-                if plat == Platform.Lib:
-                    let (base, _) = driver.lib_binding_base(exe)
-                    print(
-                        "{\"built\":"
-                        + json_str(display_path(exe))
-                        + ",\"header\":"
-                        + json_str(display_path(base + ".h"))
-                        + ",\"python\":"
-                        + json_str(display_path(base + ".py"))
-                        + "}"
-                    )
-                else:
-                    print("{\"built\":" + json_str(display_path(exe)) + "}")
+                var j = "{\"built\":" + json_str(display_path(exe))
+                match arts:
+                    case Some(la):
+                        match la.header:
+                            case Some(hp):
+                                j += ",\"header\":" + json_str(display_path(hp))
+                            case None:
+                                pass
+                        match la.python:
+                            case Some(pp):
+                                j += ",\"python\":" + json_str(display_path(pp))
+                            case None:
+                                pass
+                        match la.rust:
+                            case Some(rp):
+                                j += ",\"rust\":" + json_str(display_path(rp))
+                            case None:
+                                pass
+                        match la.ts:
+                            case Some(tp):
+                                j += ",\"ts\":" + json_str(display_path(tp))
+                            case None:
+                                pass
+                    case None:
+                        pass
+                print(j + "}")
             else:
                 g.status("Output", display_path(exe))
-                if plat == Platform.Lib:
-                    let (base, _) = driver.lib_binding_base(exe)
-                    g.status("Header", display_path(base + ".h"))
-                    g.status("Python", display_path(base + ".py"))
-                elif plat == Platform.Web and not g.quiet:
+                match arts:
+                    case Some(la):
+                        match la.header:
+                            case Some(hp):
+                                g.status("Header", display_path(hp))
+                            case None:
+                                pass
+                        match la.python:
+                            case Some(pp):
+                                g.status("Python", display_path(pp))
+                            case None:
+                                pass
+                        match la.rust:
+                            case Some(rp):
+                                g.status("Rust", display_path(rp))
+                            case None:
+                                pass
+                        match la.ts:
+                            case Some(tp):
+                                g.status("TypeScript", display_path(tp))
+                            case None:
+                                pass
+                    case None:
+                        pass
+                if plat == Platform.Web and not g.quiet:
                     let d = display_path(exe)
                     eprint(
                         f"\nOpen its index.html over HTTP, e.g. `python3 -m http.server -d {d}` and http://localhost:8000"
@@ -3026,7 +3194,7 @@ fn cmd_emit_c(g: G, a: Args) -> Result[int, str]:
     g.diags(fe)
     if fe.has_errors():
         return Ok(1)
-    let c = driver.gen_c(fe, profile_of(a), tests, platform_of(a)?)
+    let c = driver.gen_c(fe, profile_of(a), tests, platform_of(a)?, false)
     match a.val("-o"):
         case Some(out):
             write_file(out, c)?

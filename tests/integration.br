@@ -6390,3 +6390,284 @@ test "cross-target bit-identity matrix (1t/4t/32t CPU, release, C, GPU, WASM)":
     if getenv("BRINE_TEST_WASM") == Some("1"):
         let w = brine(["run", "--target", "wasm", f, "-q"])
         assert w.code == 0 and w.out == want, f"WASM32 mismatch:\n{w.all()}"
+
+test "production interop: shared/static C ABI, Python, Rust, TypeScript/Bun, and WASM":
+    let d = scratch("interop_p4")
+    let shared_dir = d + "/shared"
+    let static_dir = d + "/static"
+    let wasm_dir = d + "/wasm"
+    for sub in [shared_dir, static_dir, wasm_dir]:
+        match os.make_dir(sub):
+            case _:
+                pass
+    # 1. Verify, check rules, and verify lock on examples/interop
+    let chk = brine(["check", "--proven", "examples/interop/ledger.br"])
+    assert chk.code == 0, chk.all()
+    let rl = brine(["rules", "examples/interop/ledger.br"])
+    assert rl.code == 0 and "4 rules, 4 proven" in rl.out, rl.all()
+    let vl = brine(["verify-lock", "examples/interop"])
+    assert vl.code == 0, vl.all()
+    # 2. Invalid flag & output-path combinations fail cleanly
+    let bad1 = brine(["build", "--emit-c-header", "examples/interop/ledger.br"])
+    assert bad1.code == 2, bad1.all()
+    let bad2 = brine(["build", "--lib", "--static", "--emit-ts", "examples/interop/ledger.br"])
+    assert bad2.code == 2, bad2.all()
+    let bad3 = brine(["build", "--target", "wasm", "--emit-rust", "examples/interop/ledger.br"])
+    assert bad3.code == 2, bad3.all()
+    let bad4 = brine(
+        ["build", "--lib", "--static", "examples/interop/ledger.br", "-o", d + "/custom.lib"]
+    )
+    assert bad4.code == 2, bad4.all()
+    let bad5 = brine(
+        ["build", "--lib", "--emit-ts", "examples/interop/ledger.br", "-o", d + "/ledger.ts"]
+    )
+    assert bad5.code == 2, bad5.all()
+    # Reserved runtime symbol names cannot be exported
+    let bad_sym = d + "/bad_sym.br"
+    write(bad_sym, "export fn brine_lib_alloc(n: int) -> int:\n    return n\n")
+    let bad6 = brine(["check", bad_sym])
+    assert bad6.code == 1 and "E0710" in bad6.all(), bad6.all()
+    # Running an export-only module with `--target wasm` must fail with E0703 (no main)
+    let bad7 = brine(["run", "--target", "wasm", "examples/interop/ledger.br"])
+    assert bad7.code == 1 and "E0703" in bad7.all(), bad7.all()
+    # 3. Build shared library + .h + .py + .rs + .ts
+    let b_sh = brine(
+        [
+            "build",
+            "--json",
+            "--lib",
+            "--proven",
+            "--emit-c-header",
+            "--emit-rust",
+            "--emit-ts",
+            "examples/interop/ledger.br",
+            "-o",
+            shared_dir + "/ledger"
+        ]
+    )
+    assert b_sh.code == 0, b_sh.all()
+    assert "\"header\":" in b_sh.out and "\"python\":" in b_sh.out, b_sh.out
+    assert "\"rust\":" in b_sh.out and "\"ts\":" in b_sh.out, b_sh.out
+    assert file_exists(shared_dir + "/ledger.h")
+    assert file_exists(shared_dir + "/ledger.py")
+    assert file_exists(shared_dir + "/ledger.rs")
+    assert file_exists(shared_dir + "/ledger.ts")
+    let lib_file = shared_dir + (
+        "/ledger.dll"
+        if os.name() == "windows"
+        else ("/libledger.dylib" if os.name() == "macos" else "/libledger.so")
+    )
+    assert file_exists(lib_file)
+    # 4. Build static archive (.a) + .h + .rs (no .py/.ts)
+    let b_st = brine(
+        [
+            "build",
+            "--json",
+            "--lib",
+            "--static",
+            "--proven",
+            "--emit-c-header",
+            "--emit-rust",
+            "examples/interop/ledger.br",
+            "-o",
+            static_dir + "/libledger.a"
+        ]
+    )
+    assert b_st.code == 0, b_st.all()
+    assert "\"header\":" in b_st.out and "\"rust\":" in b_st.out, b_st.out
+    assert "\"python\":" not in b_st.out and "\"ts\":" not in b_st.out, b_st.out
+    assert file_exists(static_dir + "/libledger.a")
+    assert file_exists(static_dir + "/ledger.h")
+    assert file_exists(static_dir + "/ledger.rs")
+    # 5. Compile & run C caller against BOTH shared library and static archive
+    var cc = ""
+    for cand in ["clang", "gcc", "cc"]:
+        match os.spawn([cand, "--version"], {}, true, false):
+            case Ok(p):
+                if os.wait(p) == 0:
+                    cc = cand
+                    break
+            case Err(_):
+                pass
+    if cc != "":
+        let c_sh_exe = shared_dir + ("/c_shared.exe" if os.name() == "windows" else "/c_shared")
+        var sh_cmd = [cc, "examples/interop/c/main.c", "-I", shared_dir, lib_file, "-o", c_sh_exe]
+        if os.name() != "windows":
+            sh_cmd.push("-Wl,-rpath," + os.abs_path(shared_dir).unwrap_or(shared_dir))
+        let csh = exec(sh_cmd, {})
+        assert csh.code == 0, csh.all()
+        let rsh = exec([c_sh_exe], {})
+        assert rsh.code == 0 and "c_ok" in rsh.out, rsh.all()
+        let c_st_exe = static_dir + ("/c_static.exe" if os.name() == "windows" else "/c_static")
+        var st_cmd = [
+            cc,
+            "examples/interop/c/main.c",
+            static_dir + "/libledger.a",
+            "-I",
+            static_dir,
+            "-o",
+            c_st_exe
+        ]
+        if os.name() == "windows":
+            st_cmd.extend(["-lws2_32", "-lshell32"])
+        else:
+            st_cmd.extend(["-lm", "-lpthread", "-ldl"])
+        let cst = exec(st_cmd, {})
+        assert cst.code == 0, cst.all()
+        let rst = exec([c_st_exe], {})
+        assert rst.code == 0 and "c_ok" in rst.out, rst.all()
+    # 6. Run Python caller
+    var py = ""
+    for cand in ["python3", "python"]:
+        match os.spawn([cand, "--version"], {}, true, false):
+            case Ok(p):
+                if os.wait(p) == 0:
+                    py = cand
+                    break
+            case Err(_):
+                pass
+    if py != "":
+        let pr = exec([py, "examples/interop/python/demo.py", shared_dir], {})
+        assert pr.code == 0 and "python_ok" in pr.out, pr.all()
+    # 7. Compile & run Rust caller using auto-generated ledger.rs
+    var has_rustc = false
+    match os.spawn(["rustc", "--version"], {}, true, false):
+        case Ok(p):
+            has_rustc = os.wait(p) == 0
+        case Err(_):
+            pass
+    if has_rustc:
+        write(shared_dir + "/main.rs", text("examples/interop/rust/main.rs"))
+        let rs_exe = shared_dir + ("/rust_demo.exe" if os.name() == "windows" else "/rust_demo")
+        var rcmd = [
+            "rustc",
+            "--edition=2024",
+            shared_dir + "/main.rs",
+            "-L",
+            shared_dir,
+            "-l",
+            "dylib=ledger",
+            "-o",
+            rs_exe
+        ]
+        if os.name() != "windows":
+            rcmd.extend(
+                ["-C", "link-arg=-Wl,-rpath," + os.abs_path(shared_dir).unwrap_or(shared_dir)]
+            )
+        let rc_build = exec(rcmd, {})
+        assert rc_build.code == 0, rc_build.all()
+        let rc_run = exec([rs_exe], {})
+        assert rc_run.code == 0 and "rust_ok" in rc_run.out, rc_run.all()
+    # 7b. Windows import-library stamp invalidation + keyword escaping + embedded NUL error len
+    if os.name() == "windows":
+        let implib = shared_dir + "/ledger.lib"
+        assert file_exists(implib)
+        write(implib, "corrupted-implib")
+        let rebuild = brine(
+            [
+                "build",
+                "--lib",
+                "--proven",
+                "--emit-c-header",
+                "--emit-rust",
+                "examples/interop/ledger.br",
+                "-o",
+                shared_dir + "/ledger"
+            ]
+        )
+        assert rebuild.code == 0 and "Built" in rebuild.all(), rebuild.all()
+    let kw_dir = d + "/kw"
+    match os.make_dir(kw_dir):
+        case _:
+            pass
+    write(
+        kw_dir + "/kw.br",
+        "export fn class(crate: int) -> Result[int, str]:\n    if crate < 0:\n        return Err(\"a\\0b\")\n    return Ok(crate + 1)\n"
+    )
+    let b_kw = brine(
+        ["build", "--lib", "--emit-rust", "--emit-ts", kw_dir + "/kw.br", "-o", kw_dir + "/kw"]
+    )
+    assert b_kw.code == 0, b_kw.all()
+    if has_rustc:
+        write(
+            kw_dir + "/main.rs",
+            "mod kw;\nfn main() {\n    assert_eq!(kw::r#class(41).unwrap(), 42);\n    let e = kw::r#class(-1).unwrap_err();\n    assert_eq!(e.as_bytes(), b\"a\\0b\");\n    println!(\"kw_rs_ok\");\n}\n"
+        )
+        let kw_exe = kw_dir + ("/kw_rs.exe" if os.name() == "windows" else "/kw_rs")
+        var kcmd = [
+            "rustc",
+            "--edition=2024",
+            kw_dir + "/main.rs",
+            "-L",
+            kw_dir,
+            "-l",
+            "dylib=kw",
+            "-o",
+            kw_exe
+        ]
+        if os.name() != "windows":
+            kcmd.extend(["-C", "link-arg=-Wl,-rpath," + os.abs_path(kw_dir).unwrap_or(kw_dir)])
+        let kb = exec(kcmd, {})
+        assert kb.code == 0, kb.all()
+        let kr = exec([kw_exe], {})
+        assert kr.code == 0 and "kw_rs_ok" in kr.out, kr.all()
+    # 8. Run TypeScript/Bun FFI caller using auto-generated ledger.ts
+    var has_bun = false
+    match os.spawn(["bun", "--version"], {}, true, false):
+        case Ok(p):
+            has_bun = os.wait(p) == 0
+        case Err(_):
+            pass
+    if has_bun:
+        let br = exec(["bun", "run", "examples/interop/typescript/demo.ts", shared_dir], {})
+        assert br.code == 0 and "ts_ffi_ok" in br.out, br.all()
+        write(
+            kw_dir + "/check.ts",
+            "import { class_ } from \"./kw.ts\";\nif (class_(41n) !== 42n) throw new Error(\"bad\");\nlet got = \"\";\ntry { class_(-1n); } catch (e: any) { got = e.message; }\nif (got !== \"a\\0b\") throw new Error(\"nul mismatch: \" + JSON.stringify(got));\nconsole.log(\"kw_bun_ok\");\n"
+        )
+        let kbr = exec(["bun", "run", kw_dir + "/check.ts"], {})
+        assert kbr.code == 0 and "kw_bun_ok" in kbr.out, kbr.all()
+    # 9. Standalone WASM library + typed TypeScript loader (runs on Node.js 22+ in CI and Bun)
+    if getenv("BRINE_TEST_WASM") == Some("1"):
+        let b_w = brine(
+            [
+                "build",
+                "--json",
+                "--target",
+                "wasm",
+                "--proven",
+                "--emit-ts",
+                "--emit-c-header",
+                "examples/interop/ledger.br",
+                "-o",
+                wasm_dir + "/ledger.wasm"
+            ]
+        )
+        assert b_w.code == 0, b_w.all()
+        assert "\"ts\":" in b_w.out and "\"header\":" in b_w.out, b_w.out
+        assert file_exists(wasm_dir + "/ledger.wasm")
+        assert file_exists(wasm_dir + "/ledger.ts")
+        assert file_exists(wasm_dir + "/ledger.h")
+        let nr = exec(["node", "examples/interop/typescript/wasm_demo.ts", wasm_dir], {})
+        assert nr.code == 0 and "ts_wasm_ok" in nr.out, nr.all()
+        if has_bun:
+            let wr = exec(["bun", "run", "examples/interop/typescript/wasm_demo.ts", wasm_dir], {})
+            assert wr.code == 0 and "ts_wasm_ok" in wr.out, wr.all()
+        # Module with both `main` and `export fn` + `--target wasm --emit-c-header` must emit header
+        let dual_src = wasm_dir + "/dual.br"
+        write(
+            dual_src,
+            "export fn inc(x: int) -> int:\n    return x + 1\nfn main():\n    print(inc(1))\n"
+        )
+        let b_dual = brine(
+            [
+                "build",
+                "--target",
+                "wasm",
+                "--emit-c-header",
+                dual_src,
+                "-o",
+                wasm_dir + "/dual.wasm"
+            ]
+        )
+        assert b_dual.code == 0 and file_exists(wasm_dir + "/dual.h"), b_dual.all()
