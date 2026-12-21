@@ -48,6 +48,9 @@ fn help_text() -> str:
             "      --target <t>          host (default), lib, wasm (a .wasm module) or web (a page)",
             "  check [file]          Type-check and verify without building (fastest)",
             "      --report              list every runtime check the prover could not remove",
+            "      --fail-fast           stop after the first error (tight edit-verify loops)",
+            "      --max-errors <n>      stop after reporting <n> errors",
+            "      --no-cache            bypass the incremental proof cache",
             "  rules [file]          Show which rules in RULES.br are proven (every build proves them)",
             "      approve               record that the rules' owner approves them (RULES.lock)",
             "      --explain             the rules in plain English",
@@ -111,7 +114,10 @@ fn usage(cmd: str) -> Option[str]:
             "  --ranks <n>         run <n> cooperating processes (the `world` module)",
             "  --target wasm       build WebAssembly and run it with Node.js",
             "  --typed             require a written type on every variable",
-            "  --proven            make every runtime check the prover can't remove an error"
+            "  --proven            make every runtime check the prover can't remove an error",
+            "  --fail-fast         stop after the first error",
+            "  --max-errors <n>    stop after reporting <n> errors",
+            "  --no-cache          bypass the incremental proof cache"
         ]
     elif cmd == "build":
         ls = [
@@ -126,7 +132,10 @@ fn usage(cmd: str) -> Option[str]:
             "  --emit-c              also write the generated C next to the output",
             "  --target <t>          host (default), lib, wasm (a .wasm module) or web (a page)",
             "  --typed               require a written type on every variable",
-            "  --proven              make every runtime check the prover can't remove an error"
+            "  --proven              make every runtime check the prover can't remove an error",
+            "  --fail-fast           stop after the first error",
+            "  --max-errors <n>      stop after reporting <n> errors",
+            "  --no-cache            bypass the incremental proof cache"
         ]
     elif cmd == "check":
         ls = [
@@ -140,7 +149,10 @@ fn usage(cmd: str) -> Option[str]:
             "Options:",
             "  --report            list every runtime check the prover could not remove",
             "  --typed             require a written type on every variable",
-            "  --proven            make every runtime check the prover can't remove an error"
+            "  --proven            make every runtime check the prover can't remove an error",
+            "  --fail-fast         stop after the first error",
+            "  --max-errors <n>    stop after reporting <n> errors",
+            "  --no-cache          bypass the incremental proof cache"
         ]
     elif cmd == "rules":
         ls = [
@@ -192,7 +204,10 @@ fn usage(cmd: str) -> Option[str]:
             "  --timeout <s>       stop a test after <s> seconds (default 300; 0: no limit)",
             "  --shard <i/n>       run shard <i> of <n> (1-based, e.g. 1/4)",
             "  --typed             require a written type on every variable",
-            "  --proven            make every runtime check the prover can't remove an error"
+            "  --proven            make every runtime check the prover can't remove an error",
+            "  --fail-fast         stop after the first error",
+            "  --max-errors <n>    stop after reporting <n> errors",
+            "  --no-cache          bypass the incremental proof cache"
         ]
     elif cmd == "debug":
         ls = [
@@ -323,13 +338,18 @@ struct G:
 
     fn error(self, msg: str):
         if self.json:
-            print(diag.report_json(true, cli_code(msg), msg, [], [], [], ""))
+            print(diag.cli_error_json(cli_code(msg), msg))
         else:
             let c = self.c()
             eprint(f"{c.bold()}{c.red()}error{c.reset()}{c.bold()}: {msg}{c.reset()}")
 
     fn diags(self, fe: Frontend):
         self.diag_list(fe.diags, fe.sm)
+        if fe.truncated and not self.json and not self.quiet:
+            let c = self.c()
+            eprint(
+                f"{c.bold()}note{c.reset()}: stopped early due to `--fail-fast` / `--max-errors`"
+            )
 
     fn diag_list(self, ds: [Diag], sm: SourceMap):
         for d in ds:
@@ -397,7 +417,8 @@ const VALUE_FLAGS = [
     "--target",
     "--timeout",
     "--shard",
-    "--base"
+    "--base",
+    "--max-errors"
 ]
 
 # An option that is on or off has no value: `--json=false` would turn it on.
@@ -748,6 +769,28 @@ fn platform_of(a: Args) -> Result[Platform, str]:
 fn first_pos(a: Args) -> Option[str]:
     return Some(a.pos[0]) if len(a.pos) > 0 else None
 
+fn max_errors_of(a: Args) -> Result[int, str]:
+    var lim = 0
+    match a.val("--max-errors"):
+        case Some(v):
+            match parse_int(v):
+                case Some(n):
+                    if n < 1:
+                        return Err("`--max-errors` must be a positive integer")
+                    lim = n
+                case None:
+                    return Err("`--max-errors` must be a positive integer")
+        case None:
+            pass
+    if a.has("--fail-fast"):
+        lim = 1 if lim == 0 else min(lim, 1)
+    return Ok(lim)
+
+fn proof_cache_dir(t: Target, a: Args) -> str:
+    if a.has("--no-cache") or getenv("BRINE_NO_PROOF_CACHE") == Some("1"):
+        return ""
+    return t.cache_dir()
+
 fn build(
     g: G,
     t: Target,
@@ -755,7 +798,9 @@ fn build(
     tests: bool,
     out: Option[str],
     emit_c: bool,
-    plat: Platform
+    plat: Platform,
+    max_errors: int,
+    cache_dir: str
 ) -> Result[Option[str], str]:
     let t0 = clock()
     # the tests of a project are in all its files, as `check` sees them
@@ -767,7 +812,10 @@ fn build(
             check_main=not tests and plat != Platform.Lib,
             typed=t.typed,
             proven=t.proven,
-            strict_rules=driver.strict_rules(profile == Profile.Release)
+            strict_rules=driver.strict_rules(profile == Profile.Release),
+            need_rt=true,
+            cache_dir=cache_dir,
+            max_errors=max_errors
         ),
         whole_project(t) if tests else driver.on_disk()
     )
@@ -885,8 +933,21 @@ fn cmd_init(g: G, a: Args) -> Result[int, str]:
 
 fn cmd_build(g: G, a: Args) -> Result[int, str]:
     a.check_flags(
-        ["--release", "--debug", "--lib", "-o", "--emit-c", "--typed", "--proven", "--target"]
+        [
+            "--release",
+            "--debug",
+            "--lib",
+            "-o",
+            "--emit-c",
+            "--typed",
+            "--proven",
+            "--target",
+            "--fail-fast",
+            "--max-errors",
+            "--no-cache"
+        ]
     )?
+    let max_errs = max_errors_of(a)?
     let plat = platform_of(a)?
     let t = resolve(g, first_pos(a))?.typed_if(a)
     var out: Option[str] = None
@@ -913,7 +974,17 @@ fn cmd_build(g: G, a: Args) -> Result[int, str]:
             # single files build next to where you are, like a C compiler would
             if t.root.is_none():
                 out = Some(driver.out_file(t.name, plat))
-    match build(g, t, profile_of(a), false, out, a.has("--emit-c"), plat)?:
+    match build(
+        g,
+        t,
+        profile_of(a),
+        false,
+        out,
+        a.has("--emit-c"),
+        plat,
+        max_errs,
+        proof_cache_dir(t, a)
+    )?:
         case Some(exe):
             release(t, exe)
             if discard:
@@ -1140,8 +1211,20 @@ fn run_exe(
 
 fn cmd_run(g: G, a: Args) -> Result[int, str]:
     a.check_flags(
-        ["--release", "--debug", "--threads", "--ranks", "--typed", "--proven", "--target"]
+        [
+            "--release",
+            "--debug",
+            "--threads",
+            "--ranks",
+            "--typed",
+            "--proven",
+            "--target",
+            "--fail-fast",
+            "--max-errors",
+            "--no-cache"
+        ]
     )?
+    let max_errs = max_errors_of(a)?
     let plat = platform_of(a)?
     if plat == Platform.Web:
         return Err(
@@ -1177,7 +1260,7 @@ fn cmd_run(g: G, a: Args) -> Result[int, str]:
     if ranks > 1 and plat.is_wasm():
         return Err("`--ranks` needs native processes; WebAssembly programs run as one rank")
     var exe = ""
-    match build(g, t, profile_of(a), false, None, false, plat)?:
+    match build(g, t, profile_of(a), false, None, false, plat, max_errs, proof_cache_dir(t, a))?:
         case Some(x):
             exe = x
         case None:
@@ -1283,7 +1366,7 @@ fn cmd_debug(g: G, a: Args) -> Result[int, str]:
     a.check_flags([])?
     let t = resolve(g, first_pos(a))?
     var exe = ""
-    match build(g, t, Profile.Debug, false, None, false, Platform.Host)?:
+    match build(g, t, Profile.Debug, false, None, false, Platform.Host, 0, t.cache_dir())?:
         case Some(x):
             exe = x
         case None:
@@ -1505,7 +1588,8 @@ fn whole_project(t: Target) -> driver.Source:
     return at
 
 fn cmd_check(g: G, a: Args) -> Result[int, str]:
-    a.check_flags(["--report", "--typed", "--proven"])?
+    a.check_flags(["--report", "--typed", "--proven", "--fail-fast", "--max-errors", "--no-cache"])?
+    let max_errs = max_errors_of(a)?
     let t = resolve(g, first_pos(a))?.typed_if(a)
     let t0 = clock()
     # A project's main file starts a program, as for `brine run`, and every
@@ -1521,7 +1605,10 @@ fn cmd_check(g: G, a: Args) -> Result[int, str]:
             check_main=true,
             typed=t.typed,
             proven=t.proven,
-            strict_rules=driver.in_ci()
+            strict_rules=driver.in_ci(),
+            need_rt=false,
+            cache_dir=proof_cache_dir(t, a),
+            max_errors=max_errs
         ),
         at
     )
@@ -1543,6 +1630,8 @@ fn cmd_check(g: G, a: Args) -> Result[int, str]:
             pass
     rules_line(g, fe, t.entry)
     var proven = 0
+    var cached_fns = 0
+    var verified_fns = 0
     var remaining: [(diag.Span, str)] = []
     var kept: [(diag.Span, str)] = []
     var always: [(diag.Span, str)] = []
@@ -1550,6 +1639,8 @@ fn cmd_check(g: G, a: Args) -> Result[int, str]:
     match fe.report:
         case Some(r):
             proven = r.proven + len(r.kept)
+            cached_fns = r.cached_fns
+            verified_fns = r.verified_fns
             remaining = r.remaining
             kept = r.kept
             always = r.always
@@ -1580,9 +1671,16 @@ fn cmd_check(g: G, a: Args) -> Result[int, str]:
             let loc = fe.sm.loc(span)
             let src = fe.sm.snippet(span)
             if g.json:
+                var flat_loc = "\"file\":null,\"line\":null,\"col\":null"
+                if fe.sm.has_file(span.file):
+                    let sf = fe.sm.files[span.file]
+                    let (ln, cl) = sf.line_col(span.lo)
+                    flat_loc = "\"file\":" + json_str(sf.path) + f",\"line\":{ln},\"col\":{cl}"
                 print(
-                    "{\"runtime_check\":"
+                    "{\"schema_version\":1,\"runtime_check\":"
                     + json_str(what)
+                    + ","
+                    + flat_loc
                     + ",\"location\":"
                     + json_str(loc)
                     + ",\"spans\":["
@@ -1599,7 +1697,7 @@ fn cmd_check(g: G, a: Args) -> Result[int, str]:
                 print(loc + ": " + what + " `" + verify.split_ws(src) + "`" + note)
     if g.json:
         print(
-            "{\"ok\":true,\"checks_proven\":"
+            "{\"schema_version\":1,\"ok\":true,\"checks_proven\":"
             + f"{proven}"
             + ",\"checks_proven_still_run\":"
             + f"{len(kept)}"
@@ -1608,6 +1706,7 @@ fn cmd_check(g: G, a: Args) -> Result[int, str]:
             + ",\"checks_always_fail\":"
             + f"{len(always)}"
             + f",\"files\":{files},\"has_main\":{has_main}"
+            + f",\"cached_functions\":{cached_fns},\"verified_functions\":{verified_fns}"
             + "}"
         )
     else:
@@ -1729,7 +1828,10 @@ fn cmd_rules(g: G, a: Args) -> Result[int, str]:
             check_main=false,
             typed=t.typed,
             proven=t.proven,
-            strict_rules=true
+            strict_rules=true,
+            need_rt=false,
+            cache_dir=t.cache_dir(),
+            max_errors=0
         )
     )
     if not g.json:
@@ -2121,7 +2223,20 @@ fn parse_shard(v: str) -> Result[(int, int), str]:
     return Err(msg)
 
 fn cmd_test(g: G, a: Args) -> Result[int, str]:
-    a.check_flags(["--release", "--typed", "--proven", "--target", "--timeout", "--shard"])?
+    a.check_flags(
+        [
+            "--release",
+            "--typed",
+            "--proven",
+            "--target",
+            "--timeout",
+            "--shard",
+            "--fail-fast",
+            "--max-errors",
+            "--no-cache"
+        ]
+    )?
+    let max_errs = max_errors_of(a)?
     let plat = platform_of(a)?
     if plat == Platform.Web:
         return Err("tests run with `--target wasm` (Node.js), not in a browser")
@@ -2171,12 +2286,12 @@ fn cmd_test(g: G, a: Args) -> Result[int, str]:
     let t = resolve(g, file)?.typed_if(a)
     let profile = Profile.Release if a.has("--release") else Profile.Dev
     var exe = ""
-    match build(g, t, profile, true, None, false, plat)?:
+    match build(g, t, profile, true, None, false, plat, max_errs, proof_cache_dir(t, a))?:
         case Some(x):
             exe = x
         case None:
             return Ok(1)
-    let r = run_tests(g, t, exe, plat, filter, timeout, shard)
+    let r = run_tests(g, t, exe, plat, filter, timeout, shard, max_errs)
     release(t, exe)
     return r
 
@@ -2258,7 +2373,8 @@ fn run_tests(
     plat: Platform,
     filter: Option[str],
     timeout: int,
-    shard: (int, int)
+    shard: (int, int),
+    max_errors: int
 ) -> Result[int, str]:
     var launch = [exe]
     if plat.is_wasm():
@@ -2298,14 +2414,25 @@ fn run_tests(
         print(f"running {n} test{plural(n)} in {files} file{plural(files)}")
     let me = os.exe_path()
     let t0 = clock()
-    let workers = min(os.cpu_count(), max(n, 1))
+    let workers = (1 if max_errors == 1 else min(os.cpu_count(), max(n, 1)))
     # with --json a failed test's panic is a diagnostic: each test writes it here
     let panics = panic_base(t) if g.json and not plat.is_wasm() else ""
     # workers take jobs from the end of the queue; results are reported in order anyway
-    var queue = [i for i in 0..n]
+    var queue = [n - 1 - i for i in 0..n]
     var running: [Running] = []
+    var ran: [bool] = [false] * n
+    var fail_count = 0
+    var stopped_early = false
     var results: [TestResult] = [TestResult(k=0, name="", ok=false, text="", secs=0.0)] * n
     while len(queue) > 0 or len(running) > 0:
+        if max_errors > 0 and fail_count >= max_errors:
+            stopped_early = stopped_early or len(queue) > 0 or len(running) > 0
+            queue = []
+            for r in running:
+                os.kill(r.handle)
+                os.wait(r.handle)
+            running = []
+            break
         while len(running) < workers and len(queue) > 0:
             let k = queue.pop()
             let (idx, name) = tests[k]
@@ -2321,6 +2448,8 @@ fn run_tests(
                 case Ok(p):
                     running.push(Running(k=k, name=name, handle=p, start=start))
                 case Err(e):
+                    ran[k] = true
+                    fail_count += 1
                     results[k] = TestResult(
                         k=k,
                         name=name,
@@ -2335,6 +2464,9 @@ fn run_tests(
                 case Some(code):
                     let (o, e) = os.output(r.handle)
                     let text = with_note(o + e, exit_note(code, o + e))
+                    ran[r.k] = true
+                    if code != 0:
+                        fail_count += 1
                     results[r.k] = TestResult(
                         k=r.k,
                         name=r.name,
@@ -2350,6 +2482,8 @@ fn run_tests(
                         os.wait(r.handle)
                         let (o, e) = os.output(r.handle)
                         let note = f"timed out after {timeout}s and was stopped (`brine test --timeout <seconds>` changes the limit; 0: none)"
+                        ran[r.k] = true
+                        fail_count += 1
                         results[r.k] = TestResult(
                             k=r.k,
                             name=r.name,
@@ -2365,10 +2499,14 @@ fn run_tests(
             os.sleep(0.002)
     let c = g.c()
     var failed: [(str, str)] = []
-    for r in results:
+    var ran_count = 0
+    for i, r in enumerate(results):
+        if not ran[i]:
+            continue
+        ran_count += 1
         if g.json:
             print(
-                "{\"test\":"
+                "{\"schema_version\":1,\"test\":"
                 + json_str(r.name)
                 + f",\"ok\":{r.ok},\"seconds\":{r.secs:.3f},\"output\":"
                 + json_str(r.text)
@@ -2384,11 +2522,12 @@ fn run_tests(
             print(f"test {r.name} ... {st}")
         if not r.ok:
             failed.push((r.name, r.text))
-    let passed = n - len(failed)
+    let passed = ran_count - len(failed)
     let secs = clock() - t0
     if g.json:
+        let trunc = "true" if stopped_early else "false"
         print(
-            f"{{\"tests\":{n},\"files\":{files},\"passed\":{passed},\"failed\":{len(failed)},\"filtered_out\":{len(listed) - n},\"seconds\":{secs:.3f}}}"
+            f"{{\"schema_version\":1,\"tests\":{n},\"ran\":{ran_count},\"files\":{files},\"passed\":{passed},\"failed\":{len(failed)},\"filtered_out\":{len(listed) - n},\"truncated\":{trunc},\"seconds\":{secs:.3f}}}"
         )
     else:
         for name, text in failed:
@@ -2399,8 +2538,9 @@ fn run_tests(
             else f"{c.bold()}{c.red()}FAILED{c.reset()}"
         )
         let out = f"; {len(listed) - n} filtered out" if len(listed) > n else ""
+        let cut = f"; {n - ran_count} skipped (--fail-fast / --max-errors)" if stopped_early else ""
         print(
-            f"\ntest result: {res}. {passed} passed; {len(failed)} failed{out}; finished in {secs:.2f}s"
+            f"\ntest result: {res}. {passed} passed; {len(failed)} failed{out}{cut}; finished in {secs:.2f}s"
         )
         if len(listed) == 0:
             print(f"({no_tests_hint(t)})")
@@ -2586,7 +2726,9 @@ fn cmd_doctor(g: G) -> Result[int, str]:
             false,
             Some(project.join(dir, driver.exe_name("doctor"))),
             false,
-            Platform.Host
+            Platform.Host,
+            0,
+            ""
         ):
             case Ok(Some(exe)):
                 built = Some(exe)
@@ -2725,7 +2867,10 @@ fn cmd_emit_c(g: G, a: Args) -> Result[int, str]:
             check_main=not tests,
             typed=false,
             proven=false,
-            strict_rules=driver.strict_rules(a.has("--release"))
+            strict_rules=driver.strict_rules(a.has("--release")),
+            need_rt=true,
+            cache_dir="",
+            max_errors=0
         )
     )
     g.diags(fe)
@@ -2751,7 +2896,10 @@ fn cmd_emit_ir(g: G, a: Args) -> Result[int, str]:
             check_main=not tests,
             typed=false,
             proven=false,
-            strict_rules=driver.strict_rules(a.has("--release"))
+            strict_rules=driver.strict_rules(a.has("--release")),
+            need_rt=true,
+            cache_dir="",
+            max_errors=0
         )
     )
     g.diags(fe)

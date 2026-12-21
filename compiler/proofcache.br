@@ -1,0 +1,258 @@
+# Incremental per-function proof cache for fast verification loops.
+#
+# Each verified error-free function whose spans lie within its own source slice
+# is cached under a SHA-256 key combining:
+# - cache format version + compiler version
+# - the program's canonical type/contract/const/default/RULES interface digest
+# - any transitive callee bodies that the verifier may unfold
+# - the function's resolved, typed, expanded AST (including folded array
+#   constants, folded `embed()` payloads, expanded defaults, canonical type IDs)
+#
+# Every cache line carries a SHA-256 integrity tag (MAC) over (format, key,
+# payload), and every decoded span/tag is bounds-checked and cross-checked
+# against the function's actual checkable AST sites before being trusted.
+from diag import Span
+import project
+import sha256
+
+const CACHE_FMT = "brine-proofcache-v2"
+const MAX_ENTRIES = 16384
+
+struct CachedSpan:
+    lo: int
+    hi: int
+    what: str
+
+struct CachedProven:
+    lo: int
+    hi: int
+    tag: int
+
+struct CachedFn:
+    proven: [CachedProven]
+    remaining: [CachedSpan]
+    kept: [CachedSpan]
+    always: [CachedSpan]
+    gave_up: [CachedSpan]
+
+struct ProofCache:
+    path: str
+    entries: {str: str}
+    order: [str]
+    dirty: bool
+
+fn empty() -> ProofCache:
+    return ProofCache(path="", entries={}, order=[], dirty=false)
+
+fn cache_path(cache_dir: str, project_key: str) -> str:
+    if cache_dir == "":
+        return ""
+    let dir = project.join(cache_dir, "proofs")
+    let h = sha256.sha256_hex(project_key)[:16]
+    return project.join(dir, f"v2-{h}.pc")
+
+fn record_mac(key: str, payload: str) -> str:
+    return sha256.sha256_hex(CACHE_FMT + "\t" + key + "\t" + payload)[:16]
+
+fn load(cache_dir: str, project_key: str) -> ProofCache:
+    if cache_dir == "" or getenv("BRINE_NO_PROOF_CACHE") == Some("1"):
+        return empty()
+    let p = cache_path(cache_dir, project_key)
+    var pc = ProofCache(path=p, entries={}, order=[], dirty=false)
+    match read_file(p):
+        case Ok(text):
+            let ls = text.lines()
+            if len(ls) == 0 or ls[0] != CACHE_FMT:
+                return pc
+            for i in 1..len(ls):
+                let line = ls[i]
+                match line.find("\t"):
+                    case Some(sep1):
+                        let k = line[:sep1]
+                        let rest = line[sep1 + 1:]
+                        match rest.find("\t"):
+                            case Some(sep2):
+                                let mac = rest[:sep2]
+                                let payload = rest[sep2 + 1:]
+                                if len(k) == 64 and mac == record_mac(k, payload):
+                                    if k not in pc.entries:
+                                        pc.order.push(k)
+                                    pc.entries[k] = payload
+                            case None:
+                                pass
+                    case None:
+                        pass
+        case Err(_):
+            pass
+    return pc
+
+fn save(pc: ProofCache):
+    if not pc.dirty or pc.path == "":
+        return
+    match project.parent(pc.path):
+        case Some(d):
+            if d != "":
+                match os.make_dir(d):
+                    case _:
+                        pass
+        case None:
+            pass
+    var out = [CACHE_FMT]
+    let start = len(pc.order) - MAX_ENTRIES if len(pc.order) > MAX_ENTRIES else 0
+    for i in start..len(pc.order):
+        let k = pc.order[i]
+        match pc.entries.get(k):
+            case Some(payload):
+                let mac = record_mac(k, payload)
+                out.push(k + "\t" + mac + "\t" + payload)
+            case None:
+                pass
+    let tmp = f"{pc.path}.{os.pid()}.tmp"
+    match write_file(tmp, "\n".join(out) + "\n"):
+        case Ok(_):
+            match os.rename(tmp, pc.path):
+                case Ok(_):
+                    pass
+                case Err(_):
+                    match os.remove_file(tmp):
+                        case _:
+                            pass
+        case Err(_):
+            pass
+
+fn esc(s: str) -> str:
+    return (
+        s.replace("%", "%25")
+        .replace("|", "%7C")
+        .replace(";", "%3B")
+        .replace("\t", "%09")
+        .replace("\n", "%0A")
+        .replace("\r", "%0D")
+    )
+
+fn unesc(s: str) -> str:
+    return (
+        s.replace("%0D", "\r")
+        .replace("%0A", "\n")
+        .replace("%09", "\t")
+        .replace("%3B", ";")
+        .replace("%7C", "|")
+        .replace("%25", "%")
+    )
+
+fn encode_spans(xs: [CachedSpan]) -> str:
+    var parts: [str] = []
+    for x in xs:
+        parts.push(f"{x.lo},{x.hi},{esc(x.what)}")
+    return ";".join(parts)
+
+fn encode_proven(xs: [CachedProven]) -> str:
+    var parts: [str] = []
+    for x in xs:
+        parts.push(f"{x.lo},{x.hi},{x.tag}")
+    return ";".join(parts)
+
+fn encode(cf: CachedFn) -> str:
+    return "|".join(
+        [
+            encode_proven(cf.proven),
+            encode_spans(cf.remaining),
+            encode_spans(cf.kept),
+            encode_spans(cf.always),
+            encode_spans(cf.gave_up)
+        ]
+    )
+
+fn decode_spans(s: str, max_rel: int) -> Option[[CachedSpan]]:
+    if s == "":
+        return Some([])
+    var out: [CachedSpan] = []
+    for item in s.split(";"):
+        let p = item.split(",")
+        if len(p) != 3:
+            return None
+        match (p[0].to_int(), p[1].to_int()):
+            case (Some(lo), Some(hi)):
+                let what = unesc(p[2])
+                if lo < 0 or hi < lo or hi > max_rel or what == "":
+                    return None
+                out.push(CachedSpan(lo=lo, hi=hi, what=what))
+            case _:
+                return None
+    return Some(out)
+
+fn decode_proven(s: str, max_rel: int) -> Option[[CachedProven]]:
+    if s == "":
+        return Some([])
+    var out: [CachedProven] = []
+    for item in s.split(";"):
+        let p = item.split(",")
+        if len(p) != 3:
+            return None
+        match (p[0].to_int(), p[1].to_int(), p[2].to_int()):
+            case (Some(lo), Some(hi), Some(tag)):
+                if lo < 0 or hi < lo or hi > max_rel or tag < 0 or tag > 4:
+                    return None
+                out.push(CachedProven(lo=lo, hi=hi, tag=tag))
+            case _:
+                return None
+    return Some(out)
+
+fn decode(raw: str, max_rel: int) -> Option[CachedFn]:
+    let parts = raw.split("|")
+    if len(parts) != 5:
+        return None
+    let p = decode_proven(parts[0], max_rel)?
+    let rem = decode_spans(parts[1], max_rel)?
+    let kept = decode_spans(parts[2], max_rel)?
+    let alw = decode_spans(parts[3], max_rel)?
+    let gu = decode_spans(parts[4], max_rel)?
+    return Some(CachedFn(proven=p, remaining=rem, kept=kept, always=alw, gave_up=gu))
+
+fn lookup(pc: ProofCache, key: str, max_rel: int) -> Option[CachedFn]:
+    match pc.entries.get(key):
+        case Some(raw):
+            return decode(raw, max_rel)
+        case None:
+            return None
+
+fn store(ref pc: ProofCache, key: str, cf: CachedFn):
+    if pc.path == "" or len(key) != 64:
+        return
+    if key not in pc.entries:
+        pc.order.push(key)
+    pc.entries[key] = encode(cf)
+    pc.dirty = true
+
+fn to_rel_spans(xs: [(Span, str)], file: int, base: int, end_hi: int) -> Option[[CachedSpan]]:
+    var out: [CachedSpan] = []
+    for sp, what in xs:
+        if sp.file != file or sp.lo < base or sp.hi > end_hi or sp.lo > sp.hi or what == "":
+            return None
+        out.push(CachedSpan(lo=sp.lo - base, hi=sp.hi - base, what=what))
+    return Some(out)
+
+fn from_rel_spans(xs: [CachedSpan], file: int, base: int) -> [(Span, str)]:
+    var out: [(Span, str)] = []
+    for x in xs:
+        out.push((Span(file=file, lo=base + x.lo, hi=base + x.hi), x.what))
+    return out
+
+fn to_rel_proven(
+    xs: {(int, int, int, int): bool},
+    file: int,
+    base: int,
+    end_hi: int
+) -> Option[[CachedProven]]:
+    var out: [CachedProven] = []
+    for k in xs.keys():
+        if k.0 != file or k.1 < base or k.2 > end_hi or k.1 > k.2 or k.3 < 0 or k.3 > 4:
+            return None
+        out.push(CachedProven(lo=k.1 - base, hi=k.2 - base, tag=k.3))
+    return Some(out)
+
+fn from_rel_proven(xs: [CachedProven], file: int, base: int) -> {(int, int, int, int): bool}:
+    var out: {(int, int, int, int): bool} = {}
+    for x in xs:
+        out[(file, base + x.lo, base + x.hi, x.tag)] = true
+    return out
