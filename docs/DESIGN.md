@@ -1,7 +1,7 @@
 # Brine — Design
 
-> Status: v0.x (self-hosted: the compiler is written in brine). This document is the source of
-> truth for *why* brine is the way it is. Open questions are marked **[DECISION]**.
+> Status: v1.0.0 (self-hosted: the compiler is written in brine; see `docs/STABILITY.md` for
+> v1.x stability guarantees). This document is the source of truth for *why* brine is the way it is.
 
 ## 1. Philosophy
 

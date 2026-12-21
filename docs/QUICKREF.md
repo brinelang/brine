@@ -959,13 +959,28 @@ export fn clamp_batch(xs: [int], lo: int, hi: int) -> [int]:
     return par [max(lo, min(hi, x)) for x in xs]
 ```
 Build with `brine build --lib --release file.br -o out/core` (or `--target lib`).
-This emits a self-contained shared library (`.dll`/`.so`/`.dylib`), a C11 header
-(`core.h`), and a zero-dependency typed Python 3 module (`core.py`). Supported
-types are scalars (`i8..i64`, `u8..u64`, `int`, `f32`, `float`, `bool`), `str`,
-flat structs of scalar fields (`Order`), flat arrays `[T]` (including `[Order]`),
-`()`, and `Result[T, str]` return values (`E0710` otherwise). Every `struct
-invariant` and `requires` clause (including pure predicates and `forall`) is
-enforced automatically at the FFI boundary, input arrays are passed as zero-copy
-copy-on-write views, returned arrays come back as zero-copy `BrineArray` buffers
-(`memoryview` / `__array_interface__` / `Sequence`), and panics are isolated
-into error codes / Python `RuntimeError` without killing the host.
+This emits a self-contained shared library (`.dll`/`.so`/`.dylib`, plus `.lib`
+import library on Windows), a C11 header (`core.h`), and a zero-dependency typed
+Python 3 module (`core.py`). Add `--static` for a static archive (`.a`),
+`--emit-c-header` to explicitly request `.h`, `--emit-rust` for safe Rust edition
+2024 bindings (`core.rs`), or `--emit-ts` for TypeScript/Bun FFI bindings (`core.ts`).
+For browser, Edge, Node.js, or Bun WebAssembly modules, run
+`brine build --target wasm --emit-ts file.br -o out/core.wasm` to emit a standalone
+WASI reactor `.wasm` and typed TypeScript loader (`core.ts`). Supported types are
+scalars (`i8..i64`, `u8..u64`, `int`, `f32`, `float`, `bool`), `str`, flat structs
+of scalar fields (`Order`), flat arrays `[T]` (including `[Order]`), `()`, and
+`Result[T, str]` return values (`E0710` otherwise). Every `struct invariant` and
+`requires` clause (including pure predicates and `forall`) is enforced automatically
+at the FFI boundary, input arrays are passed as zero-copy copy-on-write views,
+returned arrays come back as zero-copy `BrineArray` buffers (`memoryview` /
+`__array_interface__` / `Sequence`), and native `--lib` builds isolate panics
+(including in `par` workers) into status `3` without killing the host (on
+`wasm32-wasip1`, where C `setjmp` is unavailable, unverified panics abort via
+WASI `proc_exit` and are caught as a JS `Error` by the generated TypeScript
+loader).
+
+## Spec locking & agent workflows
+
+- `brine check --proven --json --fail-fast`: fast incremental proof check (~10 ms warm) emitting flat schema-v1 JSONL (`error_code`, `file`, `line`, `col`, `rule_id`, `obligation_kind`, `counterexample_witness`, `suggested_fix`).
+- `brine check --report --json` and `brine explain <CODE> --json`: structured proof coverage and error documentation.
+- `brine lock` / `brine verify-lock`: compute and verify SHA-256 digests of `RULES.br`, `rules/`, `# @locked` contract surfaces, and `# @locked-start`..`# @locked-end` blocks in `brine.lock` (`E0616`).

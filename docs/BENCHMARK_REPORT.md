@@ -15,15 +15,15 @@ When AI coding agents write high-stakes systems boundaries (financial ledgers, b
 1. **Unit-test blind spots:** Modest example-based unit tests leave off-by-one boundaries, overflow ceilings, effect leaks, and privilege-monotonicity bugs undetected.
 2. **Feedback latency & diagnostic friction:** Heavyweight proof assistants often require multi-second solver/tactic rounds and specialized proof scripts, while unstructured compiler text wastes agent turns and tokens.
 
-On a reproducible **5-task systems-boundary benchmark** ([`bench/agentic/`](../bench/agentic/)) executed on Windows x86-64 (32 threads, 3 timing repetitions per measurement, `brine`, `rustc`, `gcc`, `wasi-sdk-34.0`):
+On a reproducible **5-task systems-boundary benchmark** ([`bench/agentic/`](../bench/agentic/)) executed on Windows x86-64 (32 threads, `brine 1.0.0`, `rustc`, `gcc`, `wasi-sdk-34.0`; 3 repetitions median for cold/warm checks and `--no-cache` mutation checks; single invocation for `rules`, `verify-lock`, and prover-limit probes):
 
-- **14 / 14 locked `RULES.br` rules proven** across all 5 tasks in **13.07–18.58 ms cold** (**11.31–14.17 ms warm incremental** using identical `--proven --report --json` flags), with **39 locked specification entries** verified by `brine verify-lock` in **7.43–8.52 ms**.
+- **14 / 14 locked `RULES.br` rules proven** across all 5 tasks in **12.03–15.92 ms cold** (**10.62–13.45 ms warm incremental** using identical `--proven --report --json` flags), with **39 locked specification entries** verified by `brine verify-lock` in **7.29–8.68 ms**.
 - **80 runtime safety checks proven safe** across the 5 modules: **70 eliminated** from generated code, **10 proven safe but still retained in codegen** (e.g. inside `par` lowering sites), and **0 unproven** checks remaining.
-- **15 / 15 seeded subtle boundary bugs caught (100%)** by Brine with exact expected diagnostic codes at a **15.18 ms median** per single-file check invocation (**13 / 15** with structured `counterexample_witness` models; the other 2 are static effect-leak `E0612` and static data-race `E0501` errors) in **1,623 bytes median** (~406 tokens) of flat `--json` v1 output.
-- On the same 15 seeded bugs (after clean-baseline preflight checks confirming all 10 unmodified Rust and C baselines compile and pass their unit tests), **Rust + unit tests caught 1 / 15** (`rustc` caught the concurrent thread data race with `E0382`; single-file median **176.15 ms**), and **C + unit tests caught 0 / 15** (single-file median **136.62 ms**, including a real multi-threaded OS-thread race that compiled and passed its test).
+- **15 / 15 seeded subtle boundary bugs caught (100%)** by Brine 1.0.0 with exact expected diagnostic codes at a **14.68 ms median** per single-file check invocation (**13 / 15** with structured `counterexample_witness` models; the other 2 are static effect-leak `E0612` and static data-race `E0501` errors) in **1,623 bytes median** (~406 tokens) of flat `--json` v1 output.
+- On the same 15 seeded bugs (after clean-baseline preflight checks confirming all 10 unmodified Rust and C baselines compile and pass their unit tests), **Rust + unit tests caught 1 / 15** (`rustc` caught the concurrent thread data race with `E0382`; single-file median **165.96 ms**), and **C + unit tests caught 0 / 15** (single-file median **126.17 ms**, including a real multi-threaded OS-thread race that compiled and passed its test).
 - **Cross-target bit-identity:** Task 5's parallel fixed-point physics kernel produced the exact digest `hash=69ef33a5dad2f065` across pinned native x86-64 (1t and 32t), pinned C backend, and WASM32, verified against an independent pure-Python oracle.
 
-We also explicitly measure and document **where Brine's prover intentionally stops** (§5): symbolic nonlinear distributivity, unannotated loop invariants, and float transcendental bounds fail fast (<10 ms) rather than timing out.
+We also explicitly measure and document **where Brine's prover intentionally stops** (§5): symbolic nonlinear distributivity, unannotated loop invariants, and float transcendental bounds fail fast (~8–11 ms) rather than timing out.
 
 ---
 
@@ -33,12 +33,12 @@ Each task lives in [`bench/agentic/`](../bench/agentic/) with a human-owned `RUL
 
 | # | Task | Rules Proven | Checks Proven (Elim / Retained / Unproven) | Locked Spec Entries | Cold `check --proven --report --json` | Warm Incremental | `brine verify-lock` |
 |---|---|---|---|---|---|---|---|
-| 1 | [`01_ledger`](../bench/agentic/01_ledger/) — Financial Ledger & Split Engine | 3 / 3 | 16 (14 / 2 / 0) | 8 | 15.74 ms | 12.25 ms | 7.57 ms |
-| 2 | [`02_binary_parser`](../bench/agentic/02_binary_parser/) — Zero-Copy Binary Protocol Parser | 2 / 2 | 15 (15 / 0 / 0) | 6 | 13.07 ms | 12.96 ms | 8.52 ms |
-| 3 | [`03_ring_buffer`](../bench/agentic/03_ring_buffer/) — Ring Buffer & Parallel Batch Drain | 3 / 3 | 17 (12 / 5 / 0) | 9 | 18.58 ms | 14.17 ms | 7.99 ms |
-| 4 | [`04_policy_eval`](../bench/agentic/04_policy_eval/) — Authorization / Policy Evaluator | 4 / 4 | 1 (1 / 0 / 0) | 8 | 16.47 ms | 12.54 ms | 8.31 ms |
-| 5 | [`05_fixed_point`](../bench/agentic/05_fixed_point/) — Deterministic Fixed-Point Physics Kernel | 2 / 2 | 31 (28 / 3 / 0) | 8 | 16.23 ms | 11.31 ms | 7.43 ms |
-| **Total / Median** | **5 tasks** | **14 / 14** | **80 (70 / 10 / 0)** | **39** | **16.23 ms** | **12.54 ms** | **7.99 ms** |
+| 1 | [`01_ledger`](../bench/agentic/01_ledger/) — Financial Ledger & Split Engine | 3 / 3 | 16 (14 / 2 / 0) | 8 | 13.96 ms | 11.64 ms | 7.32 ms |
+| 2 | [`02_binary_parser`](../bench/agentic/02_binary_parser/) — Zero-Copy Binary Protocol Parser | 2 / 2 | 15 (15 / 0 / 0) | 6 | 12.03 ms | 11.19 ms | 7.29 ms |
+| 3 | [`03_ring_buffer`](../bench/agentic/03_ring_buffer/) — Ring Buffer & Parallel Batch Drain | 3 / 3 | 17 (12 / 5 / 0) | 9 | 14.61 ms | 13.45 ms | 8.68 ms |
+| 4 | [`04_policy_eval`](../bench/agentic/04_policy_eval/) — Authorization / Policy Evaluator | 4 / 4 | 1 (1 / 0 / 0) | 8 | 15.63 ms | 10.62 ms | 8.35 ms |
+| 5 | [`05_fixed_point`](../bench/agentic/05_fixed_point/) — Deterministic Fixed-Point Physics Kernel | 2 / 2 | 31 (28 / 3 / 0) | 8 | 15.92 ms | 12.64 ms | 8.06 ms |
+| **Total / Median** | **5 tasks** | **14 / 14** | **80 (70 / 10 / 0)** | **39** | **14.61 ms** | **11.64 ms** | **8.06 ms** |
 
 ### Cross-Target Bit-Identity (Task 5: `05_fixed_point/driver.br`)
 
@@ -62,7 +62,7 @@ Every target below was pinned explicitly via environment variables and compared 
 | Metric | Brine (`check --proven --json`) | Rust (`rustc --test`) | C (`gcc -std=c11` + tests) |
 |---|---|---|---|
 | **Seeded bugs caught** | **15 / 15 (100%)** | **1 / 15 (6.7%)** | **0 / 15 (0%)** |
-| **Median single-file invocation time** | **15.18 ms** | 176.15 ms | 136.62 ms |
+| **Median single-file invocation time** | **14.68 ms** | 165.96 ms | 126.17 ms |
 | **Structured witness attached** | **13 / 15** *(other 2: `E0612`, `E0501`)* | 0 / 15 | 0 / 15 |
 | **Median `--json` payload size** | **1,623 bytes (~406 tokens)** | N/A (unstructured text) | N/A (unstructured text) |
 
@@ -70,21 +70,21 @@ Every target below was pinned explicitly via environment variables and compared 
 
 | Mutation ID | Defect Injected | Brine | Brine Code(s) | Witness | Brine (ms) | Rust + Tests | C + Tests |
 |---|---|---|---|---|---|---|---|
-| `ledger_01_drop_recipient_cap` | Drop recipient ceiling check (`> 1e12`) | Caught | `E0609` | Yes | 14.46 | Missed | Missed |
-| `ledger_02_off_by_one_overdraft` | Overdraft allows `from_bal + 1` | Caught | `E0609` | Yes | 14.73 | Missed | Missed |
-| `ledger_03_console_effect_leak` | Hidden `print` inside pure function | Caught | `E0612` | N/A (effect) | 17.39 | Missed | Missed |
-| `parser_01_header_len_off_by_one` | Header length check `< 5` vs `< 6` | Caught | `E0607` | Yes | 15.70 | Missed | Missed |
-| `parser_02_payload_off_by_one` | Payload guard `len - 5 < plen` | Caught | `E0602` | Yes | 14.59 | Missed | Missed |
-| `parser_03_checksum_missing_mod` | Omit `% 65536` in checksum loop | Caught | `E0604` | Yes | 13.09 | Missed | Missed |
-| `ring_01_full_check_strict_gt` | `count > cap` instead of `count >= cap` | Caught | `E0609` | Yes | 17.63 | Missed | Missed |
-| `ring_02_pop_missing_wrap` | Omit `% cap` on `head + 1` | Caught | `E0609` | Yes | 15.18 | Missed | Missed |
-| `ring_03_par_shared_mutation_race` | Unsynchronized shared write across workers | Caught | `E0501` | N/A (race) | 8.02 | **Caught** (`E0382`) | Missed |
-| `policy_01_admin_bypass_suspended` | Suspended guard skipped for `action == 3` | Caught | `E0602`, `E0605` | Yes | 15.87 | Missed | Missed |
-| `policy_02_cross_tenant_read_internal` | Cross-tenant check `action > 1` vs `> 0` | Caught | `E0602`, `E0605` | Yes | 15.90 | Missed | Missed |
-| `policy_03_break_monotonicity` | Exact `role == 1` breaks monotonicity | Caught | `E0602`, `E0605` | Yes | 15.61 | Missed | Missed |
-| `physics_01_drop_vel_clamp` | Drop velocity clamp in `step_body` | Caught | `E0609` | Yes | 14.47 | Missed | Missed |
-| `physics_02_drop_pos_clamp` | Drop position clamp in `step_body` | Caught | `E0609` | Yes | 15.11 | Missed | Missed |
-| `physics_03_wrong_clamp_upper` | `clamp_i64` returns `x` instead of `hi` | Caught | `E0602` | Yes | 17.30 | Missed | Missed |
+| `ledger_01_drop_recipient_cap` | Drop recipient ceiling check (`> 1e12`) | Caught | `E0609` | Yes | 15.14 | Missed | Missed |
+| `ledger_02_off_by_one_overdraft` | Overdraft allows `from_bal + 1` | Caught | `E0609` | Yes | 16.13 | Missed | Missed |
+| `ledger_03_console_effect_leak` | Hidden `print` inside pure function | Caught | `E0612` | N/A (effect) | 16.49 | Missed | Missed |
+| `parser_01_header_len_off_by_one` | Header length check `< 5` vs `< 6` | Caught | `E0607` | Yes | 12.11 | Missed | Missed |
+| `parser_02_payload_off_by_one` | Payload guard `len - 5 < plen` | Caught | `E0602` | Yes | 12.89 | Missed | Missed |
+| `parser_03_checksum_missing_mod` | Omit `% 65536` in checksum loop | Caught | `E0604` | Yes | 12.47 | Missed | Missed |
+| `ring_01_full_check_strict_gt` | `count > cap` instead of `count >= cap` | Caught | `E0609` | Yes | 14.68 | Missed | Missed |
+| `ring_02_pop_missing_wrap` | Omit `% cap` on `head + 1` | Caught | `E0609` | Yes | 14.67 | Missed | Missed |
+| `ring_03_par_shared_mutation_race` | Unsynchronized shared write across workers | Caught | `E0501` | N/A (race) | 7.71 | **Caught** (`E0382`) | Missed |
+| `policy_01_admin_bypass_suspended` | Suspended guard skipped for `action == 3` | Caught | `E0602`, `E0605` | Yes | 14.70 | Missed | Missed |
+| `policy_02_cross_tenant_read_internal` | Cross-tenant check `action > 1` vs `> 0` | Caught | `E0602`, `E0605` | Yes | 14.63 | Missed | Missed |
+| `policy_03_break_monotonicity` | Exact `role == 1` breaks monotonicity | Caught | `E0602`, `E0605` | Yes | 14.97 | Missed | Missed |
+| `physics_01_drop_vel_clamp` | Drop velocity clamp in `step_body` | Caught | `E0609` | Yes | 15.05 | Missed | Missed |
+| `physics_02_drop_pos_clamp` | Drop position clamp in `step_body` | Caught | `E0609` | Yes | 14.88 | Missed | Missed |
+| `physics_03_wrong_clamp_upper` | `clamp_i64` returns `x` instead of `hi` | Caught | `E0602` | Yes | 14.66 | Missed | Missed |
 
 ### Methodological Caveats & Fairness Notes
 
@@ -109,9 +109,9 @@ Brine's prover is intentionally bounded and decidable so agentic loops stay fast
 
 | Limit Probe | What Fails | Error Code | Fail-Fast Time | Recommended Workaround |
 |---|---|---|---|---|
-| `nonlinear_distributivity` | Proving `a * (b + 1) == a * b + a` for symbolic `a, b in 0..10000` without linear reformulation | `E0602` | 8.88 ms | Reformulate invariants linearly (as in Task 1's `distributed + remaining == total`) |
-| `unannotated_loop_invariant` | Loop postcondition `result == n` without an explicit inductive `invariant` annotation | `E0602` | 9.27 ms | Add explicit `invariant` and `decreases` clauses (taught in [`skills/brine-implementer/`](../skills/brine-implementer/)) |
-| `float_transcendental_nonneg` | Proving `sin(x)^2 + cos(x)^2 >= 0.0` (floating-point arithmetic solver is conservative) | `E0602` | 8.97 ms | Use fixed-point integer arithmetic for proven physics/financial kernels, or runtime guards at float boundaries |
+| `nonlinear_distributivity` | Proving `a * (b + 1) == a * b + a` for symbolic `a, b in 0..10000` without linear reformulation | `E0602` | 11.08 ms | Reformulate invariants linearly (as in Task 1's `distributed + remaining == total`) |
+| `unannotated_loop_invariant` | Loop postcondition `result == n` without an explicit inductive `invariant` annotation | `E0602` | 8.13 ms | Add explicit `invariant` and `decreases` clauses (taught in [`skills/brine-implementer/`](../skills/brine-implementer/)) |
+| `float_transcendental_nonneg` | Proving `sin(x)^2 + cos(x)^2 >= 0.0` (floating-point arithmetic solver is conservative) | `E0602` | 8.41 ms | Use fixed-point integer arithmetic for proven physics/financial kernels, or runtime guards at float boundaries |
 
 Additionally, Brine bounds the per-function solver work budget (`compiler/verify.br`, reporting `W0005` when exhausted), leaving unproven checks at runtime until complex functions are split into smaller verified helpers. See [`docs/TCB.md`](TCB.md) for the exact Trusted Computing Base boundary.
 
