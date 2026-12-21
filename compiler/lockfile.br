@@ -1,0 +1,850 @@
+# Cryptographic specification lockfile (`brine.lock`) for `brine lock` and
+# `brine verify-lock`.
+#
+# Uses Brine's own lexer and parser to hash with FIPS 180-4 SHA-256:
+# - `RULES.br` (whole file + every individual `rule "..."` block)
+# - every vocabulary file under `rules/**/*.br` (same traversal as `rules.br`)
+# - every `# @locked` contract surface on `fn` / `export fn` / `struct` / `rule`
+#   (extracted directly from parsed AST `StructDecl`/`FnDecl` spans so
+#   backslash continuations, tabs, multiline expressions, string literals, and
+#   multiline struct methods can never fool or bypass the lock)
+# - every `# @locked-start [label]` ... `# @locked-end` verbatim spec region
+#   (matched only on real lexer comment tokens, rejecting nested/orphaned/unclosed)
+#
+# All paths are normalized to forward slashes and sorted lexicographically so
+# `brine.lock` is bit-identical across Linux, macOS and Windows.
+from diag import Span, Diag, SourceMap, json_str
+import diag
+import lexer
+from lexer import Tok, Token, Kw
+import parser
+from ast import Module, StructDecl, FnDecl
+import project
+import rules
+import sha256
+
+const LOCK_FILE = "brine.lock"
+const LOCK_VERSION = 1
+const MAX_WALK_DEPTH = 32
+
+struct LockEntry:
+    kind: str
+    id: str
+    file: str
+    sha: str
+    span: Span
+
+struct ScanResult:
+    entries: [LockEntry]
+    diags: [Diag]
+    sm: SourceMap
+
+# Match compiler source normalization (`driver.read_source`): CRLF -> LF and
+# strip a leading UTF-8 BOM, preserving lone CR bytes verbatim.
+fn norm_source(s: str) -> str:
+    var t = s.replace("\r\n", "\n")
+    if t.starts_with("\u{feff}"):
+        t = t[3:]
+    return t
+
+fn norm_rel(p: str) -> str:
+    var s = p.replace("\\", "/")
+    while s.starts_with("./"):
+        s = s[2:]
+    return s
+
+fn skip_source_dir(name: str) -> bool:
+    if name == "" or name.starts_with("."):
+        return true
+    return name in ["target", "node_modules", "build", "dist", "tmp", "__pycache__"]
+
+# Collect `.br` files under `root/rel`. When `vocab_mode` is true (`rules/`),
+# match `rules.br` traversal (never skipping folders named `build`/`tmp`/etc.).
+# Reports directory read errors and bounds recursion depth against symlink loops.
+fn collect_br_files(
+    root: str,
+    rel: str,
+    vocab_mode: bool,
+    depth: int,
+    ref out: [str],
+    ref diags: [Diag]
+):
+    if depth > MAX_WALK_DEPTH:
+        let where = rel if rel != "" else "."
+        diags.push(
+            diag.error(
+                "E0616",
+                f"directory nesting exceeded {MAX_WALK_DEPTH} levels at `{where}`"
+            ).with_help("remove cyclic symlinks or shorten directory depth")
+        )
+        return
+    let dir = root if rel == "" else project.join(root, rel)
+    var names: [str] = []
+    match os.list_dir(dir):
+        case Ok(ns):
+            names = ns
+        case Err(e):
+            let where = rel if rel != "" else "."
+            diags.push(diag.error("E0616", f"could not read directory `{where}`: {e}"))
+            return
+    names.sort()
+    for name in names:
+        if name == "" or name.starts_with("."):
+            continue
+        let child_rel = name if rel == "" else rel + "/" + name
+        let full = project.join(dir, name)
+        if os.is_dir(full):
+            if vocab_mode or not skip_source_dir(name):
+                collect_br_files(root, child_rel, vocab_mode, depth + 1, ref out, ref diags)
+        elif name.ends_with(".br"):
+            out.push(norm_rel(child_rel))
+
+fn slice_span(text: str, sp: Span) -> str:
+    let lo = min(max(sp.lo, 0), len(text))
+    let hi = min(max(sp.hi, lo), len(text))
+    return text[lo:hi]
+
+# Canonical representation of a parsed struct's locked contract surface:
+# struct name, type params, every field declaration, and every `invariant`.
+# Method bodies are intentionally excluded so implementation edits never trip the lock.
+fn struct_contract_text(text: str, s: StructDecl) -> str:
+    var parts: [str] = ["struct " + s.name]
+    if len(s.tparams) > 0:
+        parts.push("tparams:" + ",".join([tp.0 for tp in s.tparams]))
+    for fd in s.fields:
+        var fl = "field:" + fd.name + ":" + slice_span(text, fd.ty.span())
+        match fd.default:
+            case Some(de):
+                fl += "=" + slice_span(text, de.span)
+            case None:
+                pass
+        parts.push(fl)
+    for inv in s.invariants:
+        parts.push("invariant:" + slice_span(text, inv.span))
+    return "\n".join(parts) + "\n"
+
+# Canonical representation of a parsed function/method's locked contract surface:
+# export/extern flags, owner type, name, type params, typed params (+ defaults),
+# return type, and every `requires`/`ensures`/`decreases` clause.
+# Function body statements are excluded so implementation edits never trip the lock.
+fn fn_contract_text(text: str, f: FnDecl) -> str:
+    var hdr = "fn "
+    if f.is_export:
+        hdr = "export " + hdr
+    if f.is_extern:
+        hdr = "extern " + hdr
+    match f.method_of:
+        case Some(owner):
+            hdr += owner + "."
+        case None:
+            pass
+    hdr += f.name
+    var parts: [str] = [hdr]
+    if len(f.tparams) > 0:
+        parts.push("tparams:" + ",".join([tp.0 for tp in f.tparams]))
+    for p in f.params:
+        var ps = "param:"
+        if p.by_ref:
+            ps += "ref "
+        if p.mutable:
+            ps += "mut "
+        ps += p.name
+        match p.ty:
+            case Some(te):
+                ps += ":" + slice_span(text, te.span())
+            case None:
+                pass
+        match p.default:
+            case Some(de):
+                ps += "=" + slice_span(text, de.span)
+            case None:
+                pass
+        parts.push(ps)
+    match f.ret:
+        case Some(rt):
+            parts.push("ret:" + slice_span(text, rt.span()))
+        case None:
+            parts.push("ret:()")
+    for r in f.requires:
+        parts.push("requires:" + slice_span(text, r.span))
+    for en in f.ensures:
+        parts.push("ensures:" + slice_span(text, en.span))
+    for dc in f.decreases:
+        parts.push("decreases:" + slice_span(text, dc.span))
+    return "\n".join(parts) + "\n"
+
+# True if every token strictly between `lo_byte` and `hi_byte` is trivia
+# (comments, newlines, indentation tokens), meaning no other code lies between
+# a `# @locked` comment and the target declaration.
+fn only_trivia_between(toks: [Token], lo_byte: int, hi_byte: int, allow_export: bool) -> bool:
+    var seen_mod = false
+    for tk in toks:
+        if tk.hi <= lo_byte:
+            continue
+        if tk.lo >= hi_byte:
+            break
+        match tk.tok:
+            case Tok.Comment(_) | Tok.Newline | Tok.Indent | Tok.Dedent:
+                pass
+            case Tok.Ident("export") | Tok.Keyword(Kw.Extern):
+                if not allow_export or seen_mod:
+                    return false
+                seen_mod = true
+            case _:
+                return false
+    return true
+
+struct DeclTarget:
+    lo: int
+    span: Span
+    sym: str
+    canon: str
+    is_mod_fn: bool
+
+fn collect_decl_targets(text: str, m: Module) -> [DeclTarget]:
+    var out: [DeclTarget] = []
+    for s in m.structs:
+        out.push(
+            DeclTarget(
+                lo=s.span.lo,
+                span=s.span,
+                sym="struct " + s.name,
+                canon=struct_contract_text(text, s),
+                is_mod_fn=false
+            )
+        )
+    for f in m.fns:
+        var sym = "fn " + f.name
+        match f.method_of:
+            case Some(owner):
+                sym = "fn " + owner + "." + f.name
+            case None:
+                pass
+        if f.is_export:
+            sym = "export " + sym
+        out.push(
+            DeclTarget(
+                lo=f.span.lo,
+                span=f.span,
+                sym=sym,
+                canon=fn_contract_text(text, f),
+                is_mod_fn=f.is_export or f.is_extern
+            )
+        )
+    for t in m.tests:
+        match t.rule:
+            case Some(ri):
+                out.push(
+                    DeclTarget(
+                        lo=t.span.lo,
+                        span=t.span,
+                        sym="rule " + ri.name,
+                        canon=slice_span(text, ri.whole),
+                        is_mod_fn=false
+                    )
+                )
+            case None:
+                pass
+    # Sort by byte offset ascending (insertion sort)
+    var i = 1
+    while i < len(out):
+        let cur = out[i]
+        var j = i
+        while j > 0 and out[j - 1].lo > cur.lo:
+            out[j] = out[j - 1]
+            j -= 1
+        out[j] = cur
+        i += 1
+    return out
+
+# Extract `# @locked` contracts and `# @locked-start`..`# @locked-end` regions
+# using real lexer comment tokens and the parsed AST.
+fn scan_locked_file(
+    rel: str,
+    text: str,
+    fid: int,
+    sm: SourceMap,
+    ref entries: [LockEntry],
+    ref diags: [Diag]
+):
+    let (toks, lds) = lexer.lex(text, fid, 0, true, false)
+    var comments: [(str, Span)] = []
+    var has_marker = false
+    for tk in toks:
+        match tk.tok:
+            case Tok.Comment(ct):
+                let tr = ct.strip()
+                if (
+                    tr == "@locked"
+                    or tr.starts_with("@locked ")
+                    or tr == "@locked-start"
+                    or tr.starts_with("@locked-start ")
+                    or tr == "@locked-end"
+                    or tr.starts_with("@locked-end ")
+                    or tr == "# @locked"
+                    or tr.starts_with("# @locked ")
+                    or tr == "# @locked-start"
+                    or tr.starts_with("# @locked-start ")
+                    or tr == "# @locked-end"
+                    or tr.starts_with("# @locked-end ")
+                ):
+                    has_marker = true
+                    comments.push((tr, Span(file=fid, lo=tk.lo, hi=tk.hi)))
+            case _:
+                pass
+    if not has_marker:
+        return
+    for d in lds:
+        if d.is_error():
+            diags.push(d)
+    let (m, pds) = parser.parse_module(text, fid, rel)
+    var parse_err = false
+    for d in pds:
+        if d.is_error():
+            diags.push(d)
+            parse_err = true
+    if parse_err:
+        return
+    let targets = collect_decl_targets(text, m)
+    var seen_ids: {str: bool} = {}
+    var open_block = false
+    var open_lbl = ""
+    var open_span = Span(file=fid, lo=0, hi=0)
+    for raw_c, csp in comments:
+        var tr = raw_c
+        if tr.starts_with("#"):
+            tr = tr[1:].strip()
+        if tr == "@locked-start" or tr.starts_with("@locked-start "):
+            if open_block:
+                diags.push(
+                    diag.error("E0616", "nested `# @locked-start` inside an open locked block")
+                    .label(csp, "nested block starts here")
+                    .label(open_span, "outer block started here")
+                    .with_help("close the outer block with `# @locked-end` before starting another")
+                )
+                return
+            open_block = true
+            open_lbl = tr[13:].strip()
+            open_span = csp
+            continue
+        if tr == "@locked-end" or tr.starts_with("@locked-end "):
+            if not open_block:
+                diags.push(
+                    diag.error(
+                        "E0616",
+                        "orphaned `# @locked-end` without matching `# @locked-start`"
+                    )
+                    .label(csp, "no open `# @locked-start` block")
+                    .with_help("remove this marker or add a matching `# @locked-start` above it")
+                )
+                continue
+            let (start_line, _) = sm.file(fid).line_col(open_span.lo)
+            let id = rel + "::" + (open_lbl if open_lbl != "" else f"block@{start_line}")
+            if id in seen_ids:
+                diags.push(
+                    diag.error("E0616", f"duplicate `@locked` identifier `{id}`")
+                    .label(open_span, "already used in this file")
+                    .with_help("give each `# @locked-start <label>` block a unique label")
+                )
+            else:
+                seen_ids[id] = true
+                # Preserve exact verbatim bytes between `# @locked-start` and `# @locked-end`.
+                let verbatim = text[open_span.lo:csp.hi]
+                entries.push(
+                    LockEntry(
+                        kind="locked_block",
+                        id=id,
+                        file=rel,
+                        sha=sha256.sha256_hex(verbatim),
+                        span=open_span
+                    )
+                )
+            open_block = false
+            open_lbl = ""
+            continue
+        if tr == "@locked" or tr.starts_with("@locked "):
+            let lbl = tr[7:].strip()
+            var found = -1
+            for ti, tg in enumerate(targets):
+                if tg.lo >= csp.hi:
+                    if only_trivia_between(toks, csp.hi, tg.lo, tg.is_mod_fn):
+                        found = ti
+                    break
+            if found < 0:
+                diags.push(
+                    diag.error(
+                        "E0616",
+                        "`# @locked` must immediately precede a `fn`, `export fn`, `struct`, or `rule` declaration"
+                    )
+                    .label(csp, "not followed by a lockable declaration")
+                    .with_help(
+                        "place `# @locked` directly above a function, struct, or rule, or use `# @locked-start` ... `# @locked-end`"
+                    )
+                )
+                continue
+            let tg = targets[found]
+            let sym = lbl if lbl != "" else tg.sym
+            let id = rel + "::" + sym
+            if id in seen_ids:
+                diags.push(
+                    diag.error("E0616", f"duplicate `@locked` contract identifier `{id}`")
+                    .label(tg.span, "duplicate locked declaration")
+                    .with_help("add a unique label: `# @locked <label>`")
+                )
+            else:
+                seen_ids[id] = true
+                entries.push(
+                    LockEntry(
+                        kind="locked_contract",
+                        id=id,
+                        file=rel,
+                        sha=sha256.sha256_hex(tg.canon),
+                        span=tg.span
+                    )
+                )
+    if open_block:
+        diags.push(
+            diag.error("E0616", "unclosed `# @locked-start` block")
+            .label(open_span, "missing matching `# @locked-end`")
+            .with_help("add `# @locked-end` after the locked specification lines")
+        )
+
+fn entry_key(e: LockEntry) -> str:
+    return e.kind + "\t" + e.id + "\t" + e.file
+
+fn sort_entries(xs: [LockEntry]) -> [LockEntry]:
+    var out = xs
+    var i = 1
+    while i < len(out):
+        let cur = out[i]
+        let ck = entry_key(cur)
+        var j = i
+        while j > 0 and entry_key(out[j - 1]) > ck:
+            out[j] = out[j - 1]
+            j -= 1
+        out[j] = cur
+        i += 1
+    return out
+
+fn manifest_digest(entries: [LockEntry]) -> str:
+    let sorted = sort_entries(entries)
+    var lines = [f"version={LOCK_VERSION}"]
+    for e in sorted:
+        lines.push(f"{e.kind}|{e.id}|{e.file}|{e.sha}")
+    return sha256.sha256_hex("\n".join(lines) + "\n")
+
+# Scan a directory/project root for RULES.br, rules/**/*.br, and all `# @locked`
+# contracts and blocks.
+fn scan_dir(root: str) -> ScanResult:
+    var sm = SourceMap.new()
+    var entries: [LockEntry] = []
+    var diags: [Diag] = []
+    let rules_path = project.join(root, rules.FILE)
+    if os.is_file(rules_path):
+        match read_file(rules_path):
+            case Ok(raw):
+                let text = norm_source(raw)
+                let fid = sm.add(rules.FILE, text)
+                entries.push(
+                    LockEntry(
+                        kind="rules_file",
+                        id=rules.FILE,
+                        file=rules.FILE,
+                        sha=sha256.sha256_hex(text),
+                        span=Span(file=fid, lo=0, hi=0)
+                    )
+                )
+                let (m, pds) = parser.parse_module(text, fid, rules.MODULE)
+                for d in pds:
+                    if d.is_error():
+                        diags.push(d)
+                for t in m.tests:
+                    match t.rule:
+                        case Some(ri):
+                            let body = slice_span(text, ri.whole)
+                            entries.push(
+                                LockEntry(
+                                    kind="rule",
+                                    id=ri.name,
+                                    file=rules.FILE,
+                                    sha=sha256.sha256_hex(body),
+                                    span=t.span
+                                )
+                            )
+                        case None:
+                            pass
+            case Err(e):
+                diags.push(diag.error("E0616", f"could not read `{rules.FILE}`: {e}"))
+    # Vocabulary files under `rules/**/*.br` (matches `rules.br`: never skips `build`/`tmp`)
+    let vocab_dir = project.join(root, rules.VOCAB)
+    var vocab_set: {str: bool} = {}
+    if os.is_dir(vocab_dir):
+        var vfiles: [str] = []
+        collect_br_files(root, rules.VOCAB, true, 0, ref vfiles, ref diags)
+        vfiles.sort()
+        for rel in vfiles:
+            vocab_set[rel] = true
+            match read_file(project.join(root, rel)):
+                case Ok(raw):
+                    let text = norm_source(raw)
+                    let fid = sm.add(rel, text)
+                    entries.push(
+                        LockEntry(
+                            kind="vocab",
+                            id=rel,
+                            file=rel,
+                            sha=sha256.sha256_hex(text),
+                            span=Span(file=fid, lo=0, hi=0)
+                        )
+                    )
+                case Err(e):
+                    diags.push(diag.error("E0616", f"could not read `{rel}`: {e}"))
+    # Scan every `.br` file under `root` for `# @locked` contracts and blocks
+    var all_br: [str] = []
+    collect_br_files(root, "", false, 0, ref all_br, ref diags)
+    for rel in vocab_set.keys():
+        if rel not in all_br:
+            all_br.push(rel)
+    all_br.sort()
+    for rel in all_br:
+        match read_file(project.join(root, rel)):
+            case Ok(raw):
+                let text = norm_source(raw)
+                if "@locked" in text:
+                    let fid = sm.add(rel, text)
+                    scan_locked_file(rel, text, fid, sm, ref entries, ref diags)
+            case Err(e):
+                diags.push(diag.error("E0616", f"could not read `{rel}`: {e}"))
+    return ScanResult(entries=sort_entries(entries), diags=diags, sm=sm)
+
+fn format_lock(entries: [LockEntry]) -> str:
+    let sorted = sort_entries(entries)
+    let digest = manifest_digest(sorted)
+    var out = [
+        "# brine.lock — cryptographic specification lock (SHA-256)",
+        "# Do not edit manually. Update with `brine lock` after human spec review.",
+        f"version = {LOCK_VERSION}",
+        "manifest_sha256 = " + json_str(digest)
+    ]
+    for e in sorted:
+        out.push("")
+        out.push("[[entry]]")
+        out.push("kind = " + json_str(e.kind))
+        out.push("id = " + json_str(e.id))
+        out.push("file = " + json_str(e.file))
+        out.push("sha256 = " + json_str(e.sha))
+    return "\n".join(out) + "\n"
+
+fn is_lower_hex64(s: str) -> bool:
+    if len(s) != 64:
+        return false
+    for b in s.bytes():
+        let v = int(b)
+        let ok = (48 <= v and v <= 57) or (97 <= v and v <= 102)
+        if not ok:
+            return false
+    return true
+
+fn hex_val(b: int) -> int:
+    if 48 <= b and b <= 57:
+        return b - 48
+    if 97 <= b and b <= 102:
+        return b - 87
+    if 65 <= b and b <= 70:
+        return b - 55
+    return -1
+
+# Symmetric JSON string decoder matching `diag.json_str` (`\"`, `\\`, `\n`,
+# `\r`, `\t`, `\uXXXX`), rejecting unsupported escape sequences.
+fn unquote_val(s: str) -> Option[str]:
+    let t = s.strip()
+    if len(t) < 2 or not t.starts_with("\"") or not t.ends_with("\""):
+        return None
+    let inner = t[1:len(t) - 1]
+    let bs = inner.bytes()
+    var out: [u8] = []
+    var i = 0
+    while i < len(bs):
+        let b = int(bs[i])
+        if b == 92:
+            if i + 1 >= len(bs):
+                return None
+            let nxt = int(bs[i + 1])
+            if nxt == 34:
+                out.push(u8(34))
+                i += 2
+            elif nxt == 92:
+                out.push(u8(92))
+                i += 2
+            elif nxt == 110:
+                out.push(u8(10))
+                i += 2
+            elif nxt == 114:
+                out.push(u8(13))
+                i += 2
+            elif nxt == 116:
+                out.push(u8(9))
+                i += 2
+            elif nxt == 117:
+                if i + 5 >= len(bs):
+                    return None
+                let h0 = hex_val(int(bs[i + 2]))
+                let h1 = hex_val(int(bs[i + 3]))
+                let h2 = hex_val(int(bs[i + 4]))
+                let h3 = hex_val(int(bs[i + 5]))
+                if h0 < 0 or h1 < 0 or h2 < 0 or h3 < 0:
+                    return None
+                let cp = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+                if cp < 0x80:
+                    out.push(u8(cp))
+                elif cp < 0x800:
+                    out.push(u8(0xC0 | (cp >> 6)))
+                    out.push(u8(0x80 | (cp & 0x3F)))
+                elif cp >= 0xD800 and cp <= 0xDFFF:
+                    return None
+                else:
+                    out.push(u8(0xE0 | (cp >> 12)))
+                    out.push(u8(0x80 | ((cp >> 6) & 0x3F)))
+                    out.push(u8(0x80 | (cp & 0x3F)))
+                i += 6
+            else:
+                return None
+        elif b == 34:
+            return None
+        else:
+            out.push(bs[i])
+            i += 1
+    match str.from_utf8(out):
+        case Ok(res):
+            return Some(res)
+        case Err(_):
+            return None
+
+fn valid_kind(k: str) -> bool:
+    return k in ["rules_file", "rule", "vocab", "locked_contract", "locked_block"]
+
+fn parse_lock_text(text: str) -> Result[(str, [LockEntry]), str]:
+    let norm = norm_source(text)
+    var seen_ver = false
+    var seen_man = false
+    var version = -1
+    var manifest = ""
+    var entries: [LockEntry] = []
+    var in_entry = false
+    var seen_k = false
+    var seen_id = false
+    var seen_f = false
+    var seen_s = false
+    var ek = ""
+    var eid = ""
+    var efile = ""
+    var esha = ""
+    let empty_sp = Span(file=-1, lo=0, hi=0)
+    for raw in norm.lines():
+        let line = raw.strip()
+        if line == "" or line.starts_with("#"):
+            continue
+        if line == "[[entry]]":
+            if in_entry:
+                if (
+                    not seen_k
+                    or not seen_id
+                    or not seen_f
+                    or not seen_s
+                    or not valid_kind(ek)
+                    or eid == ""
+                    or efile == ""
+                    or not is_lower_hex64(esha)
+                ):
+                    return Err("incomplete or invalid `[[entry]]` block in brine.lock")
+                entries.push(LockEntry(kind=ek, id=eid, file=efile, sha=esha, span=empty_sp))
+            in_entry = true
+            seen_k = false
+            seen_id = false
+            seen_f = false
+            seen_s = false
+            ek = ""
+            eid = ""
+            efile = ""
+            esha = ""
+            continue
+        match line.find("="):
+            case Some(eq):
+                let k = line[:eq].strip()
+                let v = line[eq + 1:].strip()
+                if not in_entry:
+                    if k == "version":
+                        if seen_ver:
+                            return Err("duplicate `version` key in brine.lock")
+                        seen_ver = true
+                        match v.to_int():
+                            case Some(n):
+                                version = n
+                            case None:
+                                return Err("invalid `version` in brine.lock")
+                    elif k == "manifest_sha256":
+                        if seen_man:
+                            return Err("duplicate `manifest_sha256` key in brine.lock")
+                        seen_man = true
+                        match unquote_val(v):
+                            case Some(s):
+                                manifest = s
+                            case None:
+                                return Err("invalid `manifest_sha256` in brine.lock")
+                    else:
+                        return Err(f"unknown key `{k}` in brine.lock header")
+                else:
+                    match unquote_val(v):
+                        case Some(s):
+                            if k == "kind":
+                                if seen_k:
+                                    return Err("duplicate `kind` key in brine.lock entry")
+                                seen_k = true
+                                ek = s
+                            elif k == "id":
+                                if seen_id:
+                                    return Err("duplicate `id` key in brine.lock entry")
+                                seen_id = true
+                                eid = s
+                            elif k == "file":
+                                if seen_f:
+                                    return Err("duplicate `file` key in brine.lock entry")
+                                seen_f = true
+                                efile = s
+                            elif k == "sha256":
+                                if seen_s:
+                                    return Err("duplicate `sha256` key in brine.lock entry")
+                                seen_s = true
+                                esha = s
+                            else:
+                                return Err(f"unknown key `{k}` in brine.lock entry")
+                        case None:
+                            return Err(f"invalid string value for `{k}` in brine.lock")
+            case None:
+                return Err(f"malformed line in brine.lock: `{line}`")
+    if in_entry:
+        if (
+            not seen_k
+            or not seen_id
+            or not seen_f
+            or not seen_s
+            or not valid_kind(ek)
+            or eid == ""
+            or efile == ""
+            or not is_lower_hex64(esha)
+        ):
+            return Err("incomplete or invalid `[[entry]]` block in brine.lock")
+        entries.push(LockEntry(kind=ek, id=eid, file=efile, sha=esha, span=empty_sp))
+    if not seen_ver or version != LOCK_VERSION:
+        return Err(f"unsupported brine.lock version `{version}` (expected {LOCK_VERSION})")
+    if not seen_man or not is_lower_hex64(manifest):
+        return Err("missing or invalid `manifest_sha256` in brine.lock")
+    var seen: {str: bool} = {}
+    for e in entries:
+        let k = entry_key(e)
+        if k in seen:
+            return Err(f"duplicate entry `{e.kind}:{e.id}` in brine.lock")
+        seen[k] = true
+    let expected = manifest_digest(entries)
+    if expected != manifest:
+        return Err(
+            "brine.lock integrity check failed (`manifest_sha256` does not match its entries)"
+        )
+    return Ok((manifest, sort_entries(entries)))
+
+fn find_lock_entry(xs: [LockEntry], kind: str, id: str, file: str) -> Option[LockEntry]:
+    for e in xs:
+        if e.kind == kind and e.id == id and e.file == file:
+            return Some(e)
+    return None
+
+struct VerifyResult:
+    ok: bool
+    diags: [Diag]
+    sm: SourceMap
+    manifest: str
+    entry_count: int
+
+fn verify_dir(root: str) -> VerifyResult:
+    let lp = project.join(root, LOCK_FILE)
+    let scan = scan_dir(root)
+    var sm = scan.sm
+    var diags = scan.diags
+    if not file_exists(lp):
+        diags.push(
+            diag.error("E0616", f"missing `{LOCK_FILE}` specification lockfile").with_help(
+                "run `brine lock` as the spec owner after reviewing RULES.br and commit brine.lock"
+            )
+        )
+        return VerifyResult(ok=false, diags=diags, sm=sm, manifest="", entry_count=0)
+    var raw_lock = ""
+    match read_file(lp):
+        case Ok(t):
+            raw_lock = t
+        case Err(e):
+            diags.push(diag.error("E0616", f"could not read `{LOCK_FILE}`: {e}"))
+            return VerifyResult(ok=false, diags=diags, sm=sm, manifest="", entry_count=0)
+    let lock_fid = sm.add(LOCK_FILE, norm_source(raw_lock))
+    var locked_manifest = ""
+    var locked: [LockEntry] = []
+    match parse_lock_text(raw_lock):
+        case Ok(parsed):
+            locked_manifest = parsed.0
+            locked = parsed.1
+        case Err(msg):
+            diags.push(
+                diag.error("E0616", msg)
+                .label(Span(file=lock_fid, lo=0, hi=0), "corrupted or hand-edited lockfile")
+                .with_help(
+                    "do not hand-edit brine.lock; restore it from git or regenerate it with `brine lock` after owner review"
+                )
+            )
+            return VerifyResult(ok=false, diags=diags, sm=sm, manifest="", entry_count=0)
+    let fix = "restore the locked specification, or ask the spec owner to review the change and run `brine lock`"
+    for cur in scan.entries:
+        match find_lock_entry(locked, cur.kind, cur.id, cur.file):
+            case Some(exp):
+                if exp.sha != cur.sha:
+                    var d = (
+                        diag.error(
+                            "E0616",
+                            f"locked {cur.kind} `{cur.id}` modified since `{LOCK_FILE}` was generated"
+                        )
+                        .label(cur.span, "hash does not match brine.lock")
+                        .note(f"expected sha256: {exp.sha}")
+                        .note(f"actual   sha256: {cur.sha}")
+                        .with_help(fix)
+                    )
+                    if cur.kind == "rule":
+                        d = d.with_rule(cur.id)
+                    diags.push(d)
+            case None:
+                var d = (
+                    diag.error(
+                        "E0616",
+                        f"unlocked {cur.kind} `{cur.id}` is not recorded in `{LOCK_FILE}`"
+                    )
+                    .label(cur.span, "not in brine.lock")
+                    .with_help(fix)
+                )
+                if cur.kind == "rule":
+                    d = d.with_rule(cur.id)
+                diags.push(d)
+    for exp in locked:
+        if find_lock_entry(scan.entries, exp.kind, exp.id, exp.file).is_none():
+            var d = (
+                diag.error("E0616", f"locked {exp.kind} `{exp.id}` in `{exp.file}` was removed")
+                .label(Span(file=lock_fid, lo=0, hi=0), "locked here in brine.lock")
+                .with_help(fix)
+            )
+            if exp.kind == "rule":
+                d = d.with_rule(exp.id)
+            diags.push(d)
+    let ok = not any(d.is_error() for d in diags)
+    return VerifyResult(
+        ok=ok,
+        diags=diags,
+        sm=sm,
+        manifest=locked_manifest,
+        entry_count=len(locked)
+    )

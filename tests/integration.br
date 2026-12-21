@@ -5852,3 +5852,217 @@ test "incremental proof cache and --fail-fast / --max-errors":
     )
     let tff = brine(["test", tf, "--fail-fast", "--json"])
     assert tff.code == 1 and "\"failed\":1" in tff.out and "\"truncated\":true" in tff.out, tff.out
+
+test "brine lock / verify-lock, @locked contracts, and first-party skills":
+    let d = scratch("spec-lock")
+    match os.make_dir(d + "/src"):
+        case _:
+            pass
+    match os.make_dir(d + "/rules"):
+        case _:
+            pass
+    write(d + "/brine.toml", "[package]\nname = \"vault\"\nversion = \"0.1.0\"\n")
+    write(d + "/rules/helpers.br", "fn nonneg(x: int) -> bool:\n    return x >= 0\n")
+    let vault_v1 = (
+        "\n".join(
+            [
+                "# @locked",
+                "struct Vault:",
+                "    balance: int",
+                "    invariant self.balance >= 0",
+                "",
+                "    fn peek(self) -> int:",
+                "        return self.balance",
+                "",
+                "# @locked-start limits",
+                "const MAX_DEPOSIT = 1000000",
+                "# @locked-end",
+                "",
+                "# @locked",
+                "fn deposit(v: Vault, amt: int) -> Vault:",
+                "    requires 0 <= amt <= MAX_DEPOSIT",
+                "    requires v.balance <= MAX_DEPOSIT",
+                "    ensures result.balance == v.balance + amt",
+                "    let next = v.balance + amt",
+                "    return Vault(balance=next)"
+            ]
+        )
+        + "\n"
+    )
+    write(d + "/src/vault.br", vault_v1)
+    write(
+        d + "/src/main.br",
+        "import vault\n\nfn main():\n    let v = vault.deposit(vault.Vault(balance=10), 5)\n    print(v.peek())\n"
+    )
+    let rules_v1 = (
+        "\n".join(
+            [
+                "import vault",
+                "import rules.helpers",
+                "",
+                "rule \"deposit increases balance\" for b: int, a: int:",
+                "    requires 0 <= b <= 1000000",
+                "    requires 0 <= a <= 1000000",
+                "    effects vault: none",
+                "    let v = vault.deposit(vault.Vault(balance=b), a)",
+                "    prove helpers.nonneg(v.balance)",
+                "    prove v.balance == b + a"
+            ]
+        )
+        + "\n"
+    )
+    write(d + "/RULES.br", rules_v1)
+    # 1. Missing lock fails verify-lock with E0616
+    let v0 = brine(["verify-lock", d, "--json"])
+    assert (
+        v0.code == 1 and "\"error_code\":\"E0616\"" in v0.out and "\"ok\":false" in v0.out
+    ), v0.out
+    # 2. brine lock writes brine.lock and verify-lock passes
+    let lk = brine(["lock", d, "--json"])
+    assert lk.code == 0 and "\"ok\":true" in lk.out and "\"manifest_sha256\":" in lk.out, lk.out
+    let v1 = brine(["verify-lock", d, "--json"])
+    assert v1.code == 0 and "\"ok\":true" in v1.out, v1.out
+    # 3. Editing implementation bodies of @locked fn and @locked struct method STILL passes verify-lock
+    let vault_body_edit = vault_v1.replace(
+        "    let next = v.balance + amt",
+        "    let next = amt + v.balance"
+    ).replace("        return self.balance", "        let b = self.balance\n        return b")
+    write(d + "/src/vault.br", vault_body_edit)
+    let ck = brine(["check", d])
+    assert ck.code == 0, ck.all()
+    let v2 = brine(["verify-lock", d, "--json"])
+    assert v2.code == 0 and "\"ok\":true" in v2.out, v2.out
+    # 4. Weakening @locked function ensures fails verify-lock with E0616
+    write(
+        d + "/src/vault.br",
+        vault_body_edit.replace(
+            "    ensures result.balance == v.balance + amt",
+            "    ensures result.balance >= 0"
+        )
+    )
+    let v3 = brine(["verify-lock", d, "--json"])
+    assert (
+        v3.code == 1
+        and "\"error_code\":\"E0616\"" in v3.out
+        and "\"obligation_kind\":\"spec\"" in v3.out
+    ), v3.out
+    # 5. Weakening @locked struct invariant fails verify-lock
+    write(
+        d + "/src/vault.br",
+        vault_body_edit.replace(
+            "    invariant self.balance >= 0",
+            "    invariant self.balance >= -1"
+        )
+    )
+    assert brine(["verify-lock", d, "--json"]).code == 1
+    # 6. Modifying @locked-start..@locked-end fails verify-lock
+    write(
+        d + "/src/vault.br",
+        vault_body_edit.replace("const MAX_DEPOSIT = 1000000", "const MAX_DEPOSIT = 999")
+    )
+    assert brine(["verify-lock", d, "--json"]).code == 1
+    write(d + "/src/vault.br", vault_body_edit)
+    # 7. Weakening RULES.br fails verify-lock with rule_id
+    write(
+        d + "/RULES.br",
+        rules_v1.replace("    prove v.balance == b + a", "    prove v.balance >= 0")
+    )
+    let v4 = brine(["verify-lock", d, "--json"])
+    assert (
+        v4.code == 1
+        and "\"error_code\":\"E0616\"" in v4.out
+        and "\"rule_id\":\"deposit increases balance\"" in v4.out
+    ), v4.out
+    write(d + "/RULES.br", rules_v1)
+    # 8. Modifying rules/ vocabulary fails verify-lock
+    write(d + "/rules/helpers.br", "fn nonneg(x: int) -> bool:\n    return true\n")
+    assert brine(["verify-lock", d, "--json"]).code == 1
+    write(d + "/rules/helpers.br", "fn nonneg(x: int) -> bool:\n    return x >= 0\n")
+    assert brine(["verify-lock", d, "--json"]).code == 0
+    # 9. Tampering with brine.lock fails manifest_sha256 check
+    let orig_lock = text(d + "/brine.lock")
+    write(d + "/brine.lock", orig_lock.replace("rules/helpers.br", "rules/other.br"))
+    let v5 = brine(["verify-lock", d, "--json"])
+    assert v5.code == 1 and "integrity check failed" in v5.out, v5.out
+    write(d + "/brine.lock", orig_lock)
+    # 10. Official skills and CI/pre-commit governance assets exist
+    assert file_exists("skills/brine-implementer/SKILL.md")
+    assert file_exists("skills/brine-spec-author/SKILL.md")
+    assert file_exists(".github/actions/verify-spec-lock/action.yml")
+    assert file_exists("scripts/pre-commit-spec-lock.sh")
+    assert file_exists(".pre-commit-hooks.yaml")
+    assert file_exists("templates/CODEOWNERS.example")
+    # 11. Adversarial lockfile regressions:
+    # - file argument resolves enclosing project root (src/vault.br -> d/brine.lock)
+    let vf = brine(["verify-lock", d + "/src/vault.br", "--json"])
+    assert vf.code == 0 and "\"ok\":true" in vf.out, vf.out
+    # - rules/build/extra.br is NOT skipped as a build dir
+    match os.make_dir(d + "/rules/build"):
+        case _:
+            pass
+    write(d + "/rules/build/extra.br", "fn ok_val(x: int) -> bool:\n    return x >= 0\n")
+    assert brine(["verify-lock", d, "--json"]).code == 1
+    assert brine(["lock", d]).code == 0
+    assert "rules/build/extra.br" in text(d + "/brine.lock")
+    # - marker inside string literal ignored, column-0 multiline method cannot hide second invariant,
+    #   and backslash-continued contract clause IS locked
+    let adv_dir = scratch("spec-lock-adv")
+    match os.make_dir(adv_dir):
+        case _:
+            pass
+    let adv_src = (
+        "\n".join(
+            [
+                "# @locked",
+                "struct Account:",
+                "    balance: int",
+                "    limit: int",
+                "    invariant self.balance >= 0",
+                "    fn msg(self) -> str:",
+                "        return (\"# @locked\\n\" +",
+                "\"ok\")",
+                "    invariant self.limit >= 0",
+                "",
+                "# @locked",
+                "export fn withdraw(acc: Account, amt: int) -> Result[Account, str]:",
+                "    requires amt >= 0 \\",
+                "        and amt <= 1000000",
+                "    ensures result.is_err() or result.unwrap().balance == acc.balance - amt",
+                "    if amt > acc.balance or amt > acc.limit:",
+                "        return Err(\"declined\")",
+                "    return Ok(Account(balance=acc.balance - amt, limit=acc.limit))"
+            ]
+        )
+        + "\n"
+    )
+    write(adv_dir + "/acc.br", adv_src)
+    assert brine(["check", adv_dir + "/acc.br"]).code == 0
+    let lk_adv = brine(["lock", adv_dir])
+    assert lk_adv.code == 0, lk_adv.all()
+    assert brine(["verify-lock", adv_dir]).code == 0
+    # Weakening the second invariant AFTER column-0 continuation MUST fail verify-lock
+    write(
+        adv_dir + "/acc.br",
+        adv_src.replace("invariant self.limit >= 0", "invariant self.limit >= -5")
+    )
+    assert brine(["verify-lock", adv_dir]).code == 1
+    # Weakening backslash-continued requires MUST fail verify-lock
+    write(adv_dir + "/acc.br", adv_src.replace("amt <= 1000000", "amt <= 2000000"))
+    assert brine(["verify-lock", adv_dir]).code == 1
+    write(adv_dir + "/acc.br", adv_src)
+    # Non-hex sha256 or duplicate key in brine.lock MUST fail verify-lock
+    let alock = text(adv_dir + "/brine.lock")
+    write(adv_dir + "/brine.lock", alock + "\nversion = 1\n")
+    assert brine(["verify-lock", adv_dir]).code == 1
+    # Nested / orphaned @locked-start / @locked-end MUST fail lock
+    let bad_dir = scratch("spec-lock-bad")
+    match os.make_dir(bad_dir):
+        case _:
+            pass
+    write(bad_dir + "/a.br", "# @locked-end\nfn f():\n    pass\n")
+    assert brine(["lock", bad_dir]).code == 1
+    write(
+        bad_dir + "/a.br",
+        "# @locked-start a\n# @locked-start b\n# @locked-end\nfn f():\n    pass\n"
+    )
+    assert brine(["lock", bad_dir]).code == 1

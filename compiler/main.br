@@ -20,6 +20,7 @@ import specdiff
 import lsp
 from info import builtin_module
 import rules
+import lockfile
 
 const GUIDE = embed("../docs/QUICKREF.md")
 
@@ -56,6 +57,8 @@ fn help_text() -> str:
             "      --explain             the rules in plain English",
             "      --receipt             a summary for a pull request (Markdown)",
             "      --base <rev>          also list the approvals made since a git revision",
+            "  lock [dir | file]     Hash RULES.br, rules/ and @locked contracts into brine.lock (SHA-256)",
+            "  verify-lock [dir]     Verify RULES.br, rules/ and @locked contracts against brine.lock",
             "  test [file] [filter]  Run `test \"...\":` blocks in parallel (also --target wasm)",
             "      --timeout <s>       stop a test after <s> seconds (default 300; 0: no limit)",
             "      --shard <i/n>       run shard <i> of <n> (1-based, e.g. 1/4)",
@@ -175,6 +178,23 @@ fn usage(cmd: str) -> Option[str]:
             "  --base <rev>        also list what was approved since a git revision",
             "  --typed             require a written type on every variable",
             "  --proven            make every runtime check the prover can't remove an error"
+        ]
+    elif cmd == "lock":
+        ls = [
+            "Usage: brine lock [dir | file]",
+            "",
+            "Compute FIPS 180-4 SHA-256 hashes of RULES.br (whole file and each rule),",
+            "vocabulary files in rules/, and `# @locked` / `# @locked-start`..`# @locked-end`",
+            "contract blocks, writing a tamper-evident `brine.lock` manifest."
+        ]
+    elif cmd == "verify-lock":
+        ls = [
+            "Usage: brine verify-lock [dir | file]",
+            "",
+            "Verify that RULES.br, rules/, and every `# @locked` contract block match",
+            "the SHA-256 hashes recorded in `brine.lock`. Exits 1 with E0616 diagnostics",
+            "if any locked specification was modified, removed, added, or if brine.lock",
+            "is missing or tampered with."
         ]
     elif cmd == "spec-diff":
         ls = [
@@ -551,6 +571,10 @@ fn main() -> int:
         r = cmd_spec_diff(g, rest)
     elif cmd == "rules":
         r = cmd_rules(g, rest)
+    elif cmd == "lock":
+        r = cmd_lock(g, rest)
+    elif cmd == "verify-lock":
+        r = cmd_verify_lock(g, rest)
     elif cmd == "explain":
         r = explain.explain_cmd(first_pos(rest), g.json)
     elif cmd == "guide":
@@ -580,6 +604,8 @@ fn main() -> int:
             "build",
             "check",
             "rules",
+            "lock",
+            "verify-lock",
             "test",
             "debug",
             "fmt",
@@ -1775,6 +1801,119 @@ fn rules_line(g: G, fe: Frontend, entry: str):
                 g.status("Proven", f"{n} rule{plural(n)} from {from}{more}")
         case None:
             pass
+
+fn resolve_lock_root(pos: Option[str]) -> Result[str, str]:
+    match pos:
+        case Some(p):
+            if os.is_dir(p):
+                if (
+                    file_exists(project.join(p, lockfile.LOCK_FILE))
+                    or file_exists(project.join(p, rules.FILE))
+                    or file_exists(project.join(p, "brine.toml"))
+                ):
+                    return Ok(p)
+                match project.find(p):
+                    case Some(Ok(pr)):
+                        return Ok(pr.root)
+                    case Some(Err(e)):
+                        return Err(e)
+                    case None:
+                        return Ok(p)
+            if file_exists(p):
+                let d0 = driver.dir_of(p)
+                let d = d0 if d0 != "" else "."
+                match project.find(d):
+                    case Some(Ok(pr)):
+                        return Ok(pr.root)
+                    case Some(Err(e)):
+                        return Err(e)
+                    case None:
+                        return Ok(d)
+            return Err(f"path `{p}` not found")
+        case None:
+            match project.find(os.cwd()):
+                case Some(Ok(pr)):
+                    return Ok(pr.root)
+                case Some(Err(e)):
+                    return Err(e)
+                case None:
+                    return Ok(".")
+
+fn cmd_lock(g: G, a: Args) -> Result[int, str]:
+    a.check_flags([])?
+    let root = resolve_lock_root(first_pos(a))?
+    let scan = lockfile.scan_dir(root)
+    if len(scan.diags) > 0:
+        g.diag_list(scan.diags, scan.sm)
+        if any(d.is_error() for d in scan.diags):
+            return Ok(1)
+    if len(scan.entries) == 0:
+        return Err(
+            f"nothing to lock in `{display_path(root)}`: add a `RULES.br` file or mark contracts with `# @locked`"
+        )
+    let lp = project.join(root, lockfile.LOCK_FILE)
+    let manifest = lockfile.manifest_digest(scan.entries)
+    let tmp = f"{lp}.{os.pid()}.tmp"
+    write_file(tmp, lockfile.format_lock(scan.entries))?
+    match os.rename(tmp, lp):
+        case Ok(_):
+            pass
+        case Err(_):
+            # Windows fallback if target exists
+            write_file(lp, lockfile.format_lock(scan.entries))?
+            match os.remove_file(tmp):
+                case _:
+                    pass
+    if g.json:
+        print(
+            "{\"schema_version\":1,\"ok\":true,\"lock_file\":"
+            + json_str(display_path(lp))
+            + f",\"entries\":{len(scan.entries)},\"manifest_sha256\":"
+            + json_str(manifest)
+            + "}"
+        )
+    else:
+        g.status(
+            "Locked",
+            f"{len(scan.entries)} specification entr"
+            + ("y" if len(scan.entries) == 1 else "ies")
+            + f" into {display_path(lp)} (sha256 {manifest[:12]}...)"
+        )
+    return Ok(0)
+
+fn cmd_verify_lock(g: G, a: Args) -> Result[int, str]:
+    a.check_flags([])?
+    let root = resolve_lock_root(first_pos(a))?
+    let lp = project.join(root, lockfile.LOCK_FILE)
+    let res = lockfile.verify_dir(root)
+    if len(res.diags) > 0:
+        g.diag_list(res.diags, res.sm)
+    if not res.ok:
+        if g.json:
+            print(
+                "{\"schema_version\":1,\"ok\":false,\"lock_file\":"
+                + json_str(display_path(lp))
+                + f",\"entries\":{res.entry_count},\"manifest_sha256\":"
+                + (json_str(res.manifest) if res.manifest != "" else "null")
+                + "}"
+            )
+        return Ok(1)
+    if g.json:
+        print(
+            "{\"schema_version\":1,\"ok\":true,\"lock_file\":"
+            + json_str(display_path(lp))
+            + f",\"entries\":{res.entry_count},\"manifest_sha256\":"
+            + json_str(res.manifest)
+            + "}"
+        )
+    else:
+        g.status(
+            "Verified",
+            f"{display_path(lp)}: {res.entry_count} locked specification entr"
+            + ("y" if res.entry_count == 1 else "ies")
+            + f" intact (sha256 {res.manifest[:12]}...)"
+        )
+    return Ok(0)
 
 fn cmd_rules(g: G, a: Args) -> Result[int, str]:
     a.check_flags(["--explain", "--receipt", "--base", "--typed", "--proven"])?
