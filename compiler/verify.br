@@ -2597,6 +2597,62 @@ fn collect_env_contents(env: {int: V}) -> [int]:
         collect_val_contents(env[k], ref seen, ref out)
     return out
 
+fn is_simple_env_expr(e: Expr) -> bool:
+    match e.kind:
+        case ExprKind.Int(
+            _
+        ) | ExprKind.Float(_) | ExprKind.Bool(_) | ExprKind.Str(_) | ExprKind.Ident(_):
+            return true
+        case ExprKind.Unary(_, inner):
+            return is_simple_env_expr(inner)
+        case ExprKind.Binary(op, l, r):
+            return (
+                op != BinOp.And
+                and op != BinOp.Or
+                and is_simple_env_expr(l)
+                and is_simple_env_expr(r)
+            )
+        case ExprKind.Compare(first, rest):
+            if not is_simple_env_expr(first):
+                return false
+            for _, rhs in rest:
+                if not is_simple_env_expr(rhs):
+                    return false
+            return true
+        case ExprKind.Field(inner, _, _):
+            return is_simple_env_expr(inner)
+        case ExprKind.Index(inner, idx):
+            return is_simple_env_expr(inner) and is_simple_env_expr(idx)
+        case ExprKind.Tuple(es) | ExprKind.Array(es):
+            for el in es:
+                if not is_simple_env_expr(el):
+                    return false
+            return true
+        case _:
+            return false
+
+fn is_simple_env_block(b: Block) -> bool:
+    for s in b.stmts:
+        match s.kind:
+            case StmtKind.Let(_, _, _, init, _):
+                if not is_simple_env_expr(init):
+                    return false
+            case StmtKind.Assign(t, _, v):
+                match t.kind:
+                    case ExprKind.Ident(_):
+                        if not is_simple_env_expr(v):
+                            return false
+                    case _:
+                        return false
+            case StmtKind.ExprStmt(e):
+                if not is_simple_env_expr(e):
+                    return false
+            case StmtKind.Pass:
+                pass
+            case _:
+                return false
+    return true
+
 fn common_qfacts(a: [QFact], b: [QFact]) -> [QFact]:
     var out: [QFact] = []
     let n = min(len(a), len(b))
@@ -2914,6 +2970,8 @@ fn new_vf(
         is_rec=is_rec,
         spec_scc=spec_scc,
         ensures_stack=[],
+        env_log=[],
+        env_logging=0,
         diags=[],
         own_self=-1,
         own_sid=-1,
@@ -3079,6 +3137,9 @@ struct Vf:
     # combined body+contract SCC id per function, plus active postconditions being checked/assumed
     spec_scc: [int]
     ensures_stack: [int]
+    # undo log for in-place `self.st.env` updates inside simple `if` blocks
+    env_log: [(int, Option[V])]
+    env_logging: int
     diags: [Diag]
     # in a method of a struct with an `invariant`: the `self` local, the
     # struct, and whether `self` is `ref`. `self` may break the invariant
@@ -6036,6 +6097,8 @@ struct Vf:
 
     fn bind(ref self, id: int, v: V):
         if self.live:
+            if self.env_logging > 0:
+                self.env_log.push((id, self.st.env.get(id)))
             self.st.env[id] = v
 
     fn stmt(ref self, s: Stmt):
@@ -6338,19 +6401,29 @@ struct Vf:
     # The variables of two paths' environments: a fresh value where they
     # differ, with what it equals on each path.
     fn merge_env(ref self, a: {int: V}, b: {int: V}) -> ({int: V}, [F], [F], [F]):
-        var env: {int: V} = {}
         var ea: [F] = []
         var eb: [F] = []
         var hull: [F] = []
+        var drop: [int] = []
+        var diff: [int] = []
+        for id in a.keys():
+            match b.get(id):
+                case Some(vb):
+                    if a[id] != vb:
+                        diff.push(id)
+                case None:
+                    drop.push(id)
+        if len(drop) == 0 and len(diff) == 0:
+            return (a, ea, eb, hull)
         # in a fixed order, so fresh atoms and facts are the same on every run
-        var keys = [x for x in a.keys() if x in b]
-        keys.sort()
-        for id in keys:
-            let va = a[id]
-            let vb = b[id]
+        diff.sort()
+        var env = a
+        for id in drop:
+            env.remove(id)
+        for id in diff:
             env[id] = self.merge_val(
-                va,
-                vb,
+                a[id],
+                b[id],
                 self.local_ty(id),
                 self.local_name(id),
                 ref ea,
@@ -6590,6 +6663,88 @@ struct Vf:
             return
         let k = len(self.st.facts)
         let qk = len(self.st.qfacts)
+        if (
+            i + 1 == len(branches)
+            and els.is_none()
+            and self.own_self < 0
+            and self.env_logging == 0
+            and is_simple_env_block(branches[i].1)
+        ):
+            # In-place undo-logged fast path: avoids copying and scanning the
+            # whole local env map on every simple `if cond: body` statement.
+            let log0 = len(self.env_log)
+            self.env_logging = 1
+            if c != F.True:
+                self.st.facts.push(c)
+            self.block(branches[i].1)
+            self.env_logging = 0
+            var pre: {int: Option[V]} = {}
+            var touched: [int] = []
+            for li in log0..len(self.env_log):
+                let (lid, old_v) = self.env_log[li]
+                if lid not in pre:
+                    pre[lid] = old_v
+                    touched.push(lid)
+            while len(self.env_log) > log0:
+                self.env_log.pop()
+            var then_facts: [F] = []
+            if len(self.st.facts) > k:
+                self.touch(k)
+                then_facts = self.st.facts[k:]
+                while len(self.st.facts) > k:
+                    self.st.facts.pop()
+            if len(self.st.qfacts) > qk:
+                while len(self.st.qfacts) > qk:
+                    self.st.qfacts.pop()
+            let nc = c.not_()
+            if not self.live:
+                for lid in touched:
+                    match pre[lid]:
+                        case Some(ov):
+                            self.st.env[lid] = ov
+                        case None:
+                            self.st.env.remove(lid)
+                if nc != F.True:
+                    self.st.facts.push(nc)
+                self.live = true
+                return
+            let n0 = len(self.atom_names)
+            var ea: [F] = []
+            var eb: [F] = []
+            var hull: [F] = []
+            touched.sort()
+            for lid in touched:
+                match (self.st.env.get(lid), pre[lid]):
+                    case (Some(va), Some(vb)):
+                        self.st.env[lid] = self.merge_val(
+                            va,
+                            vb,
+                            self.local_ty(lid),
+                            self.local_name(lid),
+                            ref ea,
+                            ref eb,
+                            ref hull
+                        )
+                    case (_, None):
+                        self.st.env.remove(lid)
+                    case (None, Some(_)):
+                        pass
+            var fa = then_facts
+            fa.extend(ea)
+            var fb: [F] = []
+            if nc != F.True:
+                fb.push(nc)
+            fb.extend(eb)
+            let both = F.or_([F.and_(fa), F.and_(fb)])
+            if both.size() <= MERGE_MAX:
+                self.st.facts.push(both)
+            else:
+                for f in fa:
+                    if f in fb:
+                        self.st.facts.push(f)
+                self.drop_from(n0)
+            self.st.facts.extend(hull)
+            return
         let env0 = self.st.env
         if c != F.True:
             self.st.facts.push(c)
