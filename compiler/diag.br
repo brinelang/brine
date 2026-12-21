@@ -33,6 +33,11 @@ struct Diag:
     notes: [str]
     help: [str]
     fixes: [Fix]
+    # flat schema v1 metadata for agents and tooling
+    rule_id: str
+    obligation_kind: str
+    # concrete failing values: (var_name, json_literal)
+    witness: [(str, str)]
 
     fn label(self, span: Span, msg: str) -> Diag:
         var d = self
@@ -54,6 +59,24 @@ struct Diag:
         d.fixes.push(Fix(span=span, replacement=replacement, msg=msg))
         return d
 
+    fn with_rule(self, rule_id: str) -> Diag:
+        var d = self
+        if rule_id != "":
+            d.rule_id = rule_id
+        return d
+
+    fn with_obligation(self, kind: str) -> Diag:
+        var d = self
+        if kind != "":
+            d.obligation_kind = kind
+        return d
+
+    fn with_witness(self, ws: [(str, str)]) -> Diag:
+        var d = self
+        if len(ws) > 0:
+            d.witness = ws
+        return d
+
     fn is_error(self) -> bool:
         return self.error
 
@@ -64,10 +87,32 @@ struct Diag:
         return self.labels[0].span
 
 fn error(code: str, msg: str) -> Diag:
-    return Diag(error=true, code=code, msg=msg, labels=[], notes=[], help=[], fixes=[])
+    return Diag(
+        error=true,
+        code=code,
+        msg=msg,
+        labels=[],
+        notes=[],
+        help=[],
+        fixes=[],
+        rule_id="",
+        obligation_kind="",
+        witness=[]
+    )
 
 fn warning(code: str, msg: str) -> Diag:
-    return Diag(error=false, code=code, msg=msg, labels=[], notes=[], help=[], fixes=[])
+    return Diag(
+        error=false,
+        code=code,
+        msg=msg,
+        labels=[],
+        notes=[],
+        help=[],
+        fixes=[],
+        rule_id="",
+        obligation_kind="",
+        witness=[]
+    )
 
 # A diagnostic as lines of text (the format of `brine lex` and `brine parse`).
 fn dump(d: Diag) -> [str]:
@@ -501,13 +546,102 @@ fn span_entry(sm: SourceMap, s: Span, label: str, primary: bool) -> str:
     let p = "true" if primary else "false"
     return "{" + span_json(sm, s) + ",\"label\":" + json_str(label) + ",\"primary\":" + p + "}"
 
+const JSON_SCHEMA_VERSION = 1
+
+# Default obligation kind for a diagnostic code (for the flat v1 JSON schema).
+fn default_obligation(code: str) -> str:
+    if code == "E0601":
+        return "requires"
+    if code == "E0602":
+        return "ensures"
+    if code == "E0603" or code == "E0604" or code == "E0609" or code == "E0507":
+        return "invariant"
+    if code == "E0605":
+        return "prove"
+    if code == "E0607" or code == "E0611" or code == "E0614":
+        return "safety"
+    if code == "E0612" or code == "E0503":
+        return "effect"
+    if code == "E0501" or code == "E0502":
+        return "race"
+    if code == "E0505":
+        return "control_flow"
+    if code == "E0510" or code == "E0511" or code == "E0512":
+        return "deadlock"
+    if code == "E0615":
+        return "termination"
+    if code == "E0606" or code == "E0608" or code == "E0610" or code == "E0613":
+        return "spec"
+    return ""
+
+fn witness_json(ws: [(str, str)]) -> str:
+    if len(ws) == 0:
+        return "null"
+    var parts: [str] = []
+    for k, v in ws:
+        parts.push(json_str(k) + ":" + v)
+    return "{" + ",".join(parts) + "}"
+
+fn suggested_fix_json(fixes: [Fix], help: [str]) -> str:
+    if len(fixes) > 0:
+        let f = fixes[0]
+        if f.msg != "" and f.replacement != "":
+            return json_str(f.msg + ": `" + f.replacement + "`")
+        if f.msg != "":
+            return json_str(f.msg)
+        return json_str(f.replacement)
+    if len(help) > 0:
+        return json_str(help[0])
+    return "null"
+
+fn flat_v1_extra(
+    code: str,
+    has_pos: bool,
+    has_file: bool,
+    col: int,
+    rule_id: str,
+    obligation_kind: str,
+    witness: [(str, str)],
+    fixes: [Fix],
+    help: [str]
+) -> str:
+    let ob = obligation_kind if obligation_kind != "" else default_obligation(code)
+    var o: [str] = [
+        f",\"schema_version\":{JSON_SCHEMA_VERSION}",
+        ",\"error_code\":" + ("null" if code == "" else json_str(code))
+    ]
+    if not has_pos:
+        o.push(",\"file\":null,\"line\":null,\"col\":null")
+    elif not has_file:
+        o.push(",\"line\":null,\"col\":null")
+    else:
+        o.push(f",\"col\":{col}")
+    o.push(",\"rule_id\":" + ("null" if rule_id == "" else json_str(rule_id)))
+    o.push(",\"obligation_kind\":" + ("null" if ob == "" else json_str(ob)))
+    o.push(",\"counterexample_witness\":" + witness_json(witness))
+    o.push(",\"suggested_fix\":" + suggested_fix_json(fixes, help))
+    return "".join(o)
+
+fn cli_error_json(code: str, msg: str) -> str:
+    let extra = flat_v1_extra(code, false, false, 0, "", "", [], [], [])
+    return report_json(true, code, msg, [], [], [], extra)
+
 fn to_json(d: Diag, sm: SourceMap) -> str:
     var spans: [str] = []
     for i, l in enumerate(d.labels):
         spans.push(span_entry(sm, l.span, l.msg, i == 0))
     var o: [str] = []
+    var has_pos = false
+    var has_file = false
+    var pcol = 0
     if len(d.labels) > 0:
-        o.push("," + span_json(sm, d.labels[0].span) + ",\"label\":" + json_str(d.labels[0].msg))
+        has_pos = true
+        let sp0 = d.labels[0].span
+        if sm.has_file(sp0.file):
+            has_file = true
+            let (_, c0) = sm.files[sp0.file].line_col(sp0.lo)
+            pcol = c0
+        o.push("," + span_json(sm, sp0) + ",\"label\":" + json_str(d.labels[0].msg))
     o.push(",\"related\":[")
     for i in 1..len(d.labels):
         if i > 1:
@@ -529,6 +663,19 @@ fn to_json(d: Diag, sm: SourceMap) -> str:
             + "}"
         )
     o.push("]")
+    o.push(
+        flat_v1_extra(
+            d.code,
+            has_pos,
+            has_file,
+            pcol,
+            d.rule_id,
+            d.obligation_kind,
+            d.witness,
+            d.fixes,
+            d.help
+        )
+    )
     return report_json(d.error, d.code, d.msg, spans, d.help, d.notes, "".join(o))
 
 fn span_json(sm: SourceMap, s: Span) -> str:

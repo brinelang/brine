@@ -5494,3 +5494,361 @@ test "adversarial prover soundness and hostile FFI boundary":
     assert cr.code == 0, cr.all()
     let hr = exec([c_exe], {})
     assert hr.code == 0 and hr.out == "ffi-hostile-ok\n", hr.all()
+
+test "flat --json v1 schema covers E0501, E0601, E0602, E0603, E0612, explain and report":
+    let d = scratch("json-v1")
+    # 1. E0601 (requires) + E0602 (ensures) + E0603 (invariant) with concrete counterexamples
+    let pf = d + "/proofs.br"
+    write(
+        pf,
+        "\n".join(
+            [
+                "fn need_pos(x: int) -> int:",
+                "    requires x > 0",
+                "    return x",
+                "",
+                "fn bad_req(x: int) -> int:",
+                "    return need_pos(x)",
+                "",
+                "fn bad_ens(x: int) -> int:",
+                "    requires x >= 0",
+                "    ensures result > 0",
+                "    return x",
+                "",
+                "fn bad_inv(n: int) -> int:",
+                "    var i = 0",
+                "    while i < n:",
+                "        invariant 0 <= i <= n",
+                "        i += 1",
+                "    return i",
+                "",
+                "fn main():",
+                "    pass"
+            ]
+        )
+        + "\n"
+    )
+    let po = brine(["check", pf, "--json"])
+    assert po.code == 1, po.all()
+    let plines = [l for l in po.out.lines() if "\"severity\":\"error\"" in l]
+    assert len(plines) == 3, po.out
+    for l in plines:
+        assert "\"schema_version\":1" in l, l
+        assert "\"error_code\":" in l, l
+        assert "\"file\":" in l and "\"line\":" in l and "\"col\":" in l, l
+        assert "\"rule_id\":null" in l, l
+        assert "\"suggested_fix\":" in l, l
+        assert "\"counterexample_witness\":{" in l, l
+    assert (
+        "\"error_code\":\"E0601\"" in plines[0] and "\"obligation_kind\":\"requires\"" in plines[0]
+    ), plines[0]
+    assert (
+        "\"error_code\":\"E0602\"" in plines[1] and "\"obligation_kind\":\"ensures\"" in plines[1]
+    ), plines[1]
+    assert (
+        "\"error_code\":\"E0603\"" in plines[2] and "\"obligation_kind\":\"invariant\"" in plines[2]
+    ), plines[2]
+    # build --json and test --json emit the same flat v1 schema on errors
+    let bo = brine(["build", pf, "--json"])
+    assert (
+        bo.code == 1
+        and "\"schema_version\":1" in bo.out
+        and "\"obligation_kind\":\"requires\"" in bo.out
+    ), bo.out
+    let to = brine(["test", pf, "--json"])
+    assert (
+        to.code == 1
+        and "\"schema_version\":1" in to.out
+        and "\"obligation_kind\":\"requires\"" in to.out
+    ), to.out
+    # 2. E0501 (data race)
+    let rf = d + "/race.br"
+    write(rf, "fn main():\n    var s = 0\n    par for i in 0..10:\n        s += i\n    print(s)\n")
+    let ro = brine(["check", rf, "--json"])
+    assert ro.code == 1, ro.all()
+    assert "\"error_code\":\"E0501\"" in ro.out and "\"obligation_kind\":\"race\"" in ro.out, ro.out
+    assert "\"schema_version\":1" in ro.out and "\"col\":" in ro.out, ro.out
+    # 3. E0612 (effect) with rule_id
+    let rdir = d + "/rproj"
+    match os.make_dir(rdir):
+        case _:
+            pass
+    write(
+        rdir + "/main.br",
+        "fn calc(x: int) -> int:\n    print(x)\n    return x\n\nfn main():\n    print(calc(1))\n"
+    )
+    write(
+        rdir + "/RULES.br",
+        "import main\n\nrule \"pure calc\" for x: int:\n    effects main: none\n    prove main.calc(x) == x\n"
+    )
+    let eo = brine(["check", rdir + "/main.br", "--json"])
+    assert eo.code == 1, eo.all()
+    assert (
+        "\"error_code\":\"E0612\"" in eo.out and "\"obligation_kind\":\"effect\"" in eo.out
+    ), eo.out
+    assert "\"rule_id\":\"pure calc\"" in eo.out, eo.out
+    # 4. E0503 (effect in par) and E0505 (control flow in par)
+    let peo = brine(["check", "tests/programs/par_effects.br", "--json"])
+    assert (
+        peo.code == 1
+        and "\"error_code\":\"E0503\"" in peo.out
+        and "\"obligation_kind\":\"effect\"" in peo.out
+    ), peo.out
+    let cff = d + "/par_cf.br"
+    write(cff, "fn main():\n    par for i in 0..4:\n        break\n")
+    let cfo = brine(["check", cff, "--json"])
+    assert (
+        cfo.code == 1
+        and "\"error_code\":\"E0505\"" in cfo.out
+        and "\"obligation_kind\":\"control_flow\"" in cfo.out
+    ), cfo.out
+    # 5. E0614 always-fails counterexample witness + proof_errors constant-arg witnesses
+    let af = d + "/always.br"
+    write(af, "fn main():\n    let xs = [1, 2]\n    print(xs[5])\n")
+    let afo = brine(["check", af, "--json"])
+    assert afo.code == 1 and "\"error_code\":\"E0614\"" in afo.out, afo.out
+    assert "\"counterexample_witness\":{\"index\":5,\"length\":2}" in afo.out, afo.out
+    let perr = brine(["check", "tests/programs/proof_errors.br", "--json"])
+    assert perr.code == 1, perr.all()
+    assert "\"counterexample_witness\":{\"x\":5,\"lo\":10,\"hi\":0}" in perr.out, perr.out
+    assert "\"counterexample_witness\":{\"len(xs)\":3,\"i\":3}" in perr.out, perr.out
+    # 6. E0613 changed approved rule carries rule_id
+    let ldir = d + "/lockproj"
+    match os.make_dir(ldir):
+        case _:
+            pass
+    write(
+        ldir + "/main.br",
+        "fn inc(x: int) -> int:\n    requires x >= 0 and x < 1000\n    return x + 1\n\nfn main():\n    print(inc(1))\n"
+    )
+    write(
+        ldir + "/RULES.br",
+        "import main\n\nrule \"positive\" for x: int:\n    requires x >= 0 and x < 1000\n    prove main.inc(x) > 0\n"
+    )
+    assert brine(["rules", "approve", ldir + "/main.br"]).code == 0
+    write(
+        ldir + "/RULES.br",
+        "import main\n\nrule \"positive\" for x: int:\n    requires x >= 0 and x < 1000\n    prove main.inc(x) >= 0\n"
+    )
+    let e613 = brine_env(["check", ldir + "/main.br", "--json"], {"CI": "1"})
+    assert (
+        e613.code == 1
+        and "\"error_code\":\"E0613\"" in e613.out
+        and "\"rule_id\":\"positive\"" in e613.out
+    ), e613.out
+    # 7. explain --json and check --report --json + full JSONL parse validation
+    let ex = brine(["explain", "E0601", "--json"])
+    assert (
+        ex.code == 0 and "\"schema_version\":1" in ex.out and "\"error_code\":\"E0601\"" in ex.out
+    ), ex.out
+    let repf = d + "/rep.br"
+    write(
+        repf,
+        "fn get(xs: [int], i: int) -> int:\n    return xs[i]\n\nfn main():\n    print(get([1, 2], 0))\n"
+    )
+    let rp = brine(["check", repf, "--report", "--json"])
+    assert rp.code == 0, rp.all()
+    let rlines = [l for l in rp.out.lines() if l.starts_with("{")]
+    assert len(rlines) >= 2, rp.out
+    assert (
+        "\"schema_version\":1" in rlines[0]
+        and "\"runtime_check\":" in rlines[0]
+        and "\"col\":" in rlines[0]
+    ), rlines[0]
+    let summary = rlines[len(rlines) - 1]
+    assert (
+        "\"schema_version\":1" in summary
+        and "\"checks_proven\":" in summary
+        and "\"checks_remaining\":1" in summary
+    ), summary
+    # Parse every emitted JSONL line strictly with Python's json.loads
+    var py = ""
+    for cand in ["python3", "python"]:
+        match os.spawn([cand, "--version"], {}, true, false):
+            case Ok(p):
+                if os.wait(p) == 0:
+                    py = cand
+                    break
+            case Err(_):
+                pass
+    if py != "":
+        let validator = d + "/validate_json.py"
+        write(
+            validator,
+            "\n".join(
+                [
+                    "import json, sys",
+                    "diag_keys = ['schema_version','severity','code','error_code','message','file','line','col','rule_id','obligation_kind','counterexample_witness','suggested_fix','spans','help','notes','fixes']",
+                    "with open(sys.argv[1], encoding='utf-8') as f:",
+                    "    for line in f:",
+                    "        line = line.strip()",
+                    "        if not line: continue",
+                    "        obj = json.loads(line)",
+                    "        assert isinstance(obj, dict) and obj.get('schema_version') == 1, obj",
+                    "        if 'severity' in obj:",
+                    "            for k in diag_keys:",
+                    "                assert k in obj, (k, obj)",
+                    "            if obj['counterexample_witness'] is not None:",
+                    "                assert isinstance(obj['counterexample_witness'], dict), obj",
+                    "print('json-schema-ok')"
+                ]
+            ) + "\n"
+        )
+        let bundle = d + "/all.jsonl"
+        write(
+            bundle,
+            po.out
+            + "\n"
+            + ro.out
+            + "\n"
+            + eo.out
+            + "\n"
+            + peo.out
+            + "\n"
+            + cfo.out
+            + "\n"
+            + afo.out
+            + "\n"
+            + perr.out
+            + "\n"
+            + e613.out
+            + "\n"
+            + ex.out
+            + "\n"
+            + rp.out
+            + "\n"
+        )
+        let vr = exec([py, validator, bundle], {})
+        assert vr.code == 0 and "json-schema-ok" in vr.out, vr.all()
+
+test "incremental proof cache and --fail-fast / --max-errors":
+    let d = scratch("proof-cache")
+    match os.make_dir(d + "/src"):
+        case _:
+            pass
+    write(d + "/brine.toml", "[package]\nname = \"p50\"\nversion = \"0.1.0\"\n")
+    var mod_a: [str] = []
+    for k in 0..25:
+        mod_a.push(f"fn fa_{k}(x: int) -> int:")
+        mod_a.push("    requires 0 <= x <= 1000")
+        mod_a.push(f"    ensures result >= {k}")
+        mod_a.push("    var acc = x")
+        mod_a.push(f"    acc += {k}")
+        mod_a.push("    return acc")
+        mod_a.push("")
+    write(d + "/src/moda.br", "\n".join(mod_a))
+    var mod_b: [str] = []
+    for k in 0..25:
+        mod_b.push(f"fn fb_{k}(x: int) -> int:")
+        mod_b.push("    requires 0 <= x <= 1000")
+        mod_b.push(f"    ensures result >= {k}")
+        mod_b.push("    var acc = x")
+        mod_b.push(f"    acc += {k}")
+        mod_b.push("    return acc")
+        mod_b.push("")
+    write(d + "/src/modb.br", "\n".join(mod_b))
+    write(
+        d + "/src/main.br",
+        "import moda\nimport modb\n\nfn main():\n    print(moda.fa_0(5) + modb.fb_0(5))\n"
+    )
+    write(
+        d + "/RULES.br",
+        "import moda\n\nrule \"fa_0 nonneg\" for x: int:\n    requires 0 <= x <= 100\n    prove moda.fa_0(x) >= 0\n"
+    )
+    # Cold check populates cache
+    let c1 = brine(["check", d, "--json"])
+    assert c1.code == 0, c1.all()
+    assert "\"cached_functions\":0" in c1.out, c1.out
+    # Warm unchanged check hits cache for every function
+    let t0 = clock()
+    let c2 = brine(["check", d, "--json"])
+    let dt = clock() - t0
+    assert c2.code == 0, c2.all()
+    assert "\"verified_functions\":0" in c2.out, c2.out
+    assert field(c2.out, "cached_functions").to_int().unwrap_or(0) >= 50, c2.out
+    # Edit 1 function body in modb: >= 50 functions still hit cache, only 1 re-verifies
+    mod_b[4] = "    acc += 0 + 0"
+    write(d + "/src/modb.br", "\n".join(mod_b))
+    let c3 = brine(["check", d, "--json"])
+    assert c3.code == 0, c3.all()
+    assert "\"verified_functions\":1" in c3.out, c3.out
+    assert field(c3.out, "cached_functions").to_int().unwrap_or(0) >= 50, c3.out
+    # --no-cache bypasses cache
+    let c4 = brine(["check", d, "--no-cache", "--json"])
+    assert c4.code == 0 and "\"cached_functions\":0" in c4.out, c4.out
+    # Breaking RULES.br invalidates cleanly and fails
+    write(
+        d + "/RULES.br",
+        "import moda\n\nrule \"fa_0 impossible\" for x: int:\n    requires 0 <= x <= 100\n    prove moda.fa_0(x) > 5000\n"
+    )
+    let c5 = brine(["check", d, "--json"])
+    assert c5.code == 1 and "\"rule_id\":\"fa_0 impossible\"" in c5.out, c5.out
+    # --fail-fast and --max-errors
+    let mf = d + "/many.br"
+    write(
+        mf,
+        "\n".join(
+            [
+                "fn f1(x: int) -> int:",
+                "    ensures result > x",
+                "    return x",
+                "fn f2(x: int) -> int:",
+                "    ensures result > x",
+                "    return x",
+                "fn f3(x: int) -> int:",
+                "    ensures result > x",
+                "    return x",
+                "fn f4(x: int) -> int:",
+                "    ensures result > x",
+                "    return x"
+            ]
+        )
+        + "\n"
+    )
+    let m_all = brine(["check", mf, "--json"])
+    let n_all = len([l for l in m_all.out.lines() if "\"severity\":\"error\"" in l])
+    assert n_all == 4, m_all.out
+    let m_ff = brine(["check", mf, "--fail-fast", "--json"])
+    let n_ff = len([l for l in m_ff.out.lines() if "\"severity\":\"error\"" in l])
+    assert m_ff.code == 1 and n_ff == 1, m_ff.out
+    let m_two = brine(["check", mf, "--max-errors", "2", "--json"])
+    let n_two = len([l for l in m_two.out.lines() if "\"severity\":\"error\"" in l])
+    assert m_two.code == 1 and n_two == 2, m_two.out
+    let m_bad = brine(["check", mf, "--max-errors", "0"])
+    assert m_bad.code == 2, m_bad.all()
+    assert dt < 5.0, f"warm check took {dt}s"
+    # Soundness regression: array const shrink, embed() shrink, and tampered cache file
+    let sd = d + "/sound"
+    match os.make_dir(sd):
+        case _:
+            pass
+    write(sd + "/data.txt", "abcd")
+    write(
+        sd + "/main.br",
+        "const TABLE = [1, 2]\nfn get_t() -> int:\n    return TABLE[1]\nfn get_e() -> str:\n    let s = embed(\"data.txt\")\n    return s[3]\nfn main():\n    print(get_t())\n    print(get_e())\n"
+    )
+    assert brine(["check", sd + "/main.br", "--proven"]).code == 0
+    # Shrinking array const must invalidate cache and fail
+    write(
+        sd + "/main.br",
+        "const TABLE = [1]\nfn get_t() -> int:\n    return TABLE[1]\nfn get_e() -> str:\n    let s = embed(\"data.txt\")\n    return s[3]\nfn main():\n    print(get_t())\n    print(get_e())\n"
+    )
+    let ac = brine(["check", sd + "/main.br", "--proven", "--json"])
+    assert ac.code == 1 and "\"error_code\":\"E0614\"" in ac.out, ac.out
+    # Restore array const, shrink embedded file -> must invalidate cache and fail
+    write(
+        sd + "/main.br",
+        "const TABLE = [1, 2]\nfn get_t() -> int:\n    return TABLE[1]\nfn get_e() -> str:\n    let s = embed(\"data.txt\")\n    return s[3]\nfn main():\n    print(get_t())\n    print(get_e())\n"
+    )
+    assert brine(["check", sd + "/main.br", "--proven"]).code == 0
+    write(sd + "/data.txt", "a")
+    let em = brine(["check", sd + "/main.br", "--proven", "--json"])
+    assert em.code == 1, em.all()
+    # Test runner --fail-fast stops after 1 failing test
+    let tf = d + "/tff.br"
+    write(
+        tf,
+        "test \"t1\":\n    assert false\ntest \"t2\":\n    assert false\ntest \"t3\":\n    assert false\n"
+    )
+    let tff = brine(["test", tf, "--fail-fast", "--json"])
+    assert tff.code == 1 and "\"failed\":1" in tff.out and "\"truncated\":true" in tff.out, tff.out

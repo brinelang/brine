@@ -13,10 +13,14 @@
 from diag import Span, Diag, SourceMap
 import diag
 from types import Ty, IntTy, FloatTy, Res, CallRes, Builtin, NumM, StrM, Reducer, WorldOp, LocalInfo, LocalKind, int_ty
+import types
 from ast import BinOp, CmpOp, UnOp, FSeg, Arg, Comp, Expr, ExprKind, LetPat, Pattern, PatKind, Case, Stmt, StmtKind, Block, FnDecl, Program, mk
 from ast import children, left_chain, left_spine, stmt_exprs, stmt_blocks, lvalue_root, local_of
 from info import ProgramInfo, ConstVal, TryKind, try_kind, PRELUDE, RT
 from rules import builtin_effect, os_effect
+import rules
+import sha256
+import proofcache
 from solver import Lin, F, AtomSet, prove_work, prove_capped, local_facts, atoms_of, counterexample, PROVED, GAVE_UP, wrapping_abs, wrapping_neg, add_i128, mul_i128, neg_i128, ATOM_UNKNOWN, I64_BOUND
 from checks import Check, Stop, builtin_stops, reduce_stops, convert_stops, world_stops, os_stops
 
@@ -32,6 +36,11 @@ struct Report:
     always: [(Span, str)]
     # remaining checks the prover gave up on at a limit of their function (W0005)
     gave_up: [(Span, str)]
+    # incremental proof cache statistics
+    cached_fns: int
+    verified_fns: int
+    # true when verification stopped early due to `--fail-fast` / `--max-errors`
+    truncated: bool
 
 enum V:
     Int(l: Lin)
@@ -212,6 +221,741 @@ const TAG_CONV = 4
 fn key(span: Span, tag: int) -> (int, int, int, int):
     return (span.file, span.lo, span.hi, tag)
 
+fn canon_ty(t: Ty, info: ProgramInfo) -> str:
+    match t:
+        case Ty.Int(k):
+            return k.suffix()
+        case Ty.Float(FloatTy.F32):
+            return "f32"
+        case Ty.Float(FloatTy.F64):
+            return "f64"
+        case Ty.Bool:
+            return "bool"
+        case Ty.Str:
+            return "str"
+        case Ty.Unit:
+            return "()"
+        case Ty.Array(e):
+            return "[" + canon_ty(e, info) + "]"
+        case Ty.Map(k, v):
+            return "{" + canon_ty(k, info) + ":" + canon_ty(v, info) + "}"
+        case Ty.Tuple(ts):
+            return "(" + ",".join([canon_ty(x, info) for x in ts]) + ")"
+        case Ty.Struct(id):
+            if 0 <= id < len(info.structs):
+                let s = info.structs[id]
+                return f"S{id}:{s.module}:{s.name}"
+            return f"S{id}"
+        case Ty.Enum(id):
+            if 0 <= id < len(info.enums):
+                let e = info.enums[id]
+                return f"E{id}:{e.module}:{e.name}"
+            return f"E{id}"
+        case Ty.Range:
+            return "range"
+        case Ty.Ptr:
+            return "ptr"
+        case Ty.Never:
+            return "never"
+        case Ty.Error:
+            return "err"
+        case Ty.Unknown:
+            return "unk"
+
+fn hash_res(r: Res) -> str:
+    match r:
+        case Res.Unresolved:
+            return "U"
+        case Res.Local(id):
+            return f"L{id}"
+        case Res.Const(id):
+            return f"C{id}"
+        case Res.Fn(id):
+            return f"F{id}"
+        case Res.Struct(id):
+            return f"S{id}"
+        case Res.Enum(id):
+            return f"E{id}"
+        case Res.Module(id):
+            return f"M{id}"
+        case Res.World:
+            return "W"
+        case Res.Os:
+            return "O"
+        case Res.Variant(eid, vi):
+            return f"V{eid}.{vi}"
+
+fn hash_builtin(b: Builtin) -> str:
+    match b:
+        case Builtin.Math1(n):
+            return "M1:" + n
+        case Builtin.Math2(n):
+            return "M2:" + n
+        case Builtin.Str(m):
+            return "S:" + m.c_name()
+        case Builtin.Num(m):
+            for nm, mm in types.num_methods():
+                if mm == m:
+                    return "N:" + nm
+            return "N:?"
+        case Builtin.Embed:
+            return "Embed"
+        case Builtin.Old:
+            return "Old"
+        case Builtin.FromBits:
+            return "FromBits"
+        case Builtin.FromLeBytes:
+            return "FromLeBytes"
+        case Builtin.FromBeBytes:
+            return "FromBeBytes"
+        case Builtin.FromUtf8:
+            return "FromUtf8"
+        case Builtin.ToInt:
+            return "ToInt"
+        case Builtin.ToFloat:
+            return "ToFloat"
+        case Builtin.Push:
+            return "Push"
+        case Builtin.Pop:
+            return "Pop"
+        case Builtin.PopAt:
+            return "PopAt"
+        case Builtin.Insert:
+            return "Insert"
+        case Builtin.Extend:
+            return "Extend"
+        case Builtin.IndexOf:
+            return "IndexOf"
+        case Builtin.IndexFrom:
+            return "IndexFrom"
+        case Builtin.Sort:
+            return "Sort"
+        case Builtin.Reverse:
+            return "Reverse"
+        case Builtin.Clear:
+            return "Clear"
+        case Builtin.Get:
+            return "Get"
+        case Builtin.Remove:
+            return "Remove"
+        case Builtin.Keys:
+            return "Keys"
+        case Builtin.Values:
+            return "Values"
+        case Builtin.Items:
+            return "Items"
+        case _:
+            for nm, bb in types.builtins():
+                if bb == b:
+                    return nm
+            return "B"
+
+fn hash_cres(c: CallRes, info: ProgramInfo) -> str:
+    match c:
+        case CallRes.Unresolved:
+            return "U"
+        case CallRes.Fn(id):
+            return f"F{id}"
+        case CallRes.Method(id):
+            return f"M{id}"
+        case CallRes.Ctor(id):
+            return f"K{id}"
+        case CallRes.Variant(eid, vi):
+            return f"V{eid}.{vi}"
+        case CallRes.Builtin(b):
+            return "B:" + hash_builtin(b)
+        case CallRes.Reduce(r):
+            match r:
+                case Reducer.Sum:
+                    return "R:sum"
+                case Reducer.Product:
+                    return "R:prod"
+                case Reducer.Min:
+                    return "R:min"
+                case Reducer.Max:
+                    return "R:max"
+                case Reducer.Any:
+                    return "R:any"
+                case Reducer.All:
+                    return "R:all"
+                case Reducer.First:
+                    return "R:first"
+        case CallRes.World(_):
+            return "W"
+        case CallRes.Os(_):
+            return "O"
+        case CallRes.Convert(t):
+            return "T:" + canon_ty(t, info)
+        case CallRes.Prim(n):
+            return "P:" + n
+        case CallRes.Range:
+            return "Rng"
+        case CallRes.In:
+            return "In"
+
+fn push_pat(p: Pattern, ref out: [str]):
+    out.push(f"p({p.local})")
+    match p.vres:
+        case Some(vr):
+            out.push(f"v({vr.0},{vr.1})")
+        case None:
+            pass
+    match p.kind:
+        case PatKind.Wild:
+            out.push("_")
+        case PatKind.Bind(n):
+            out.push("b:" + n)
+        case PatKind.Int(v):
+            out.push(f"i:{v}")
+        case PatKind.Str(s):
+            out.push(f"s:{len(s)}:{s}")
+        case PatKind.Bool(b):
+            out.push("t" if b else "f")
+        case PatKind.Variant(path, _):
+            out.push("vp:" + ".".join(path))
+            for fp in p.fields:
+                push_pat(fp, ref out)
+        case PatKind.Tuple(es):
+            out.push("tup(")
+            for e in es:
+                push_pat(e, ref out)
+            out.push(")")
+        case PatKind.Or(alts):
+            out.push("or(")
+            for a in alts:
+                push_pat(a, ref out)
+            out.push(")")
+
+fn push_expr(e: Expr, info: ProgramInfo, base: int, ref out: [str]):
+    out.push(
+        "e("
+        + canon_ty(e.ty, info)
+        + ","
+        + hash_res(e.res)
+        + ","
+        + hash_cres(e.cres, info)
+        + f",{e.idx},{e.local},"
+        + f"{e.span.lo - base}:{e.span.hi - base}"
+        + ")"
+    )
+    match e.kind:
+        case ExprKind.Int(v):
+            out.push(f"I:{v}")
+        case ExprKind.UInt(v):
+            out.push(f"U:{v}")
+        case ExprKind.Float(x):
+            out.push(f"F:{x.to_bits()}")
+        case ExprKind.Bool(b):
+            out.push("B:1" if b else "B:0")
+        case ExprKind.Str(s):
+            out.push(f"S:{len(s)}:" + sha256.sha256_hex(s)[:16])
+        case ExprKind.FStr(segs):
+            out.push("FS(")
+            for sg in segs:
+                match sg:
+                    case FSeg.Lit(t):
+                        out.push(f"L:{len(t)}:{t}")
+                    case FSeg.Part(pe, sp):
+                        push_expr(pe, info, base, ref out)
+                        match sp:
+                            case Some(fs):
+                                out.push("sp:" + fs)
+                            case None:
+                                pass
+            out.push(")")
+        case ExprKind.Ident(n):
+            out.push("Id:" + n)
+        case ExprKind.Unary(op, inner):
+            match op:
+                case UnOp.Neg:
+                    out.push("Un:-")
+                case UnOp.Not:
+                    out.push("Un:!")
+                case UnOp.BitNot:
+                    out.push("Un:~")
+            push_expr(inner, info, base, ref out)
+        case ExprKind.Try(inner):
+            out.push("Try")
+            push_expr(inner, info, base, ref out)
+        case ExprKind.Binary(op, l, r):
+            out.push("Bin:" + op.sym())
+            push_expr(l, info, base, ref out)
+            push_expr(r, info, base, ref out)
+        case ExprKind.Compare(first, rest):
+            out.push("Cmp(")
+            push_expr(first, info, base, ref out)
+            for op, rhs in rest:
+                out.push(op.sym())
+                push_expr(rhs, info, base, ref out)
+            out.push(")")
+        case ExprKind.IfElse(c, t, el):
+            out.push("IfE(")
+            push_expr(c, info, base, ref out)
+            push_expr(t, info, base, ref out)
+            push_expr(el, info, base, ref out)
+            out.push(")")
+        case ExprKind.Match(sc, cs):
+            out.push("ME(")
+            push_expr(sc, info, base, ref out)
+            for ca in cs:
+                push_pat(ca.pat, ref out)
+                match ca.guard:
+                    case Some(ge):
+                        push_expr(ge, info, base, ref out)
+                    case None:
+                        pass
+                push_block(ca.body, info, base, ref out)
+            out.push(")")
+        case ExprKind.Call(callee, args):
+            out.push("Call(")
+            push_expr(callee, info, base, ref out)
+            for a in args:
+                out.push("r" if a.by_ref else "v")
+                push_expr(a.expr, info, base, ref out)
+            out.push(")")
+        case ExprKind.MethodCall(recv, name, _, args):
+            out.push("MCall:" + name + "(")
+            push_expr(recv, info, base, ref out)
+            for a in args:
+                out.push("r" if a.by_ref else "v")
+                push_expr(a.expr, info, base, ref out)
+            out.push(")")
+        case ExprKind.Field(inner, name, _):
+            out.push("Fld:" + name)
+            push_expr(inner, info, base, ref out)
+        case ExprKind.Index(inner, idx):
+            out.push("Idx(")
+            push_expr(inner, info, base, ref out)
+            push_expr(idx, info, base, ref out)
+            out.push(")")
+        case ExprKind.Slice(inner, lo, hi):
+            out.push("Slc(")
+            push_expr(inner, info, base, ref out)
+            match lo:
+                case Some(le):
+                    push_expr(le, info, base, ref out)
+                case None:
+                    out.push("N")
+            match hi:
+                case Some(he):
+                    push_expr(he, info, base, ref out)
+                case None:
+                    out.push("N")
+            out.push(")")
+        case ExprKind.Array(es):
+            out.push(f"Arr[{len(es)}](")
+            for el in es:
+                push_expr(el, info, base, ref out)
+            out.push(")")
+        case ExprKind.Map(entries):
+            out.push(f"Map[{len(entries)}](")
+            for k, v in entries:
+                push_expr(k, info, base, ref out)
+                push_expr(v, info, base, ref out)
+            out.push(")")
+        case ExprKind.Contains(it, col, neg):
+            out.push("NotIn(" if neg else "In(")
+            push_expr(it, info, base, ref out)
+            push_expr(col, info, base, ref out)
+            out.push(")")
+        case ExprKind.Tuple(es):
+            out.push(f"Tup[{len(es)}](")
+            for el in es:
+                push_expr(el, info, base, ref out)
+            out.push(")")
+        case ExprKind.Range(lo, hi, inc):
+            out.push("RngI(" if inc else "Rng(")
+            push_expr(lo, info, base, ref out)
+            push_expr(hi, info, base, ref out)
+            out.push(")")
+        case ExprKind.Comp(c):
+            out.push("Comp(" + ("par" if c.par else "seq") + "," + c.name)
+            match c.key:
+                case Some(ke):
+                    push_expr(ke, info, base, ref out)
+                case None:
+                    pass
+            push_expr(c.iter, info, base, ref out)
+            match c.filter:
+                case Some(fe):
+                    push_expr(fe, info, base, ref out)
+                case None:
+                    pass
+            push_expr(c.body, info, base, ref out)
+            out.push(")")
+        case ExprKind.ParTuple(es):
+            out.push("ParT(")
+            for el in es:
+                push_expr(el, info, base, ref out)
+            out.push(")")
+        case ExprKind.Repeat(el, cnt):
+            out.push("Rep(")
+            push_expr(el, info, base, ref out)
+            push_expr(cnt, info, base, ref out)
+            out.push(")")
+        case ExprKind.Quant(fa, nm, _, it, bd):
+            out.push(("Forall:" if fa else "Exists:") + nm + "(")
+            push_expr(it, info, base, ref out)
+            push_expr(bd, info, base, ref out)
+            out.push(")")
+        case ExprKind.Error:
+            out.push("Err")
+
+fn push_stmt(s: Stmt, info: ProgramInfo, base: int, ref out: [str]):
+    out.push(f"st({s.local},{len(s.locals)},{s.span.lo - base}:{s.span.hi - base})")
+    match s.kind:
+        case StmtKind.Let(m, _, _, init, is_ref):
+            out.push("Let(" + ("v" if m else "l") + ("r" if is_ref else ""))
+            for lid in s.locals:
+                out.push(f"{lid}")
+            push_expr(init, info, base, ref out)
+            out.push(")")
+        case StmtKind.LetElse(pat, init, els):
+            out.push("LetE(")
+            push_pat(pat, ref out)
+            push_expr(init, info, base, ref out)
+            push_block(els, info, base, ref out)
+            out.push(")")
+        case StmtKind.Assign(t, op, v):
+            match op:
+                case Some(o):
+                    out.push("Asg:" + o.sym())
+                case None:
+                    out.push("Asg:=")
+            push_expr(t, info, base, ref out)
+            push_expr(v, info, base, ref out)
+        case StmtKind.ExprStmt(e):
+            out.push("ES(")
+            push_expr(e, info, base, ref out)
+            out.push(")")
+        case StmtKind.If(bs, els):
+            out.push("If(")
+            for c, b in bs:
+                push_expr(c, info, base, ref out)
+                push_block(b, info, base, ref out)
+            match els:
+                case Some(eb):
+                    push_block(eb, info, base, ref out)
+                case None:
+                    pass
+            out.push(")")
+        case StmtKind.While(c, invs, decs, b):
+            out.push("Wh(")
+            push_expr(c, info, base, ref out)
+            for iv in invs:
+                push_expr(iv, info, base, ref out)
+            for dc in decs:
+                push_expr(dc, info, base, ref out)
+            push_block(b, info, base, ref out)
+            out.push(")")
+        case StmtKind.For(nm, _, _, it, invs, b, is_par):
+            out.push(("PFor:" if is_par else "For:") + nm + "(")
+            push_expr(it, info, base, ref out)
+            for iv in invs:
+                push_expr(iv, info, base, ref out)
+            push_block(b, info, base, ref out)
+            out.push(")")
+        case StmtKind.Match(sc, cs):
+            out.push("Mt(")
+            push_expr(sc, info, base, ref out)
+            for ca in cs:
+                push_pat(ca.pat, ref out)
+                match ca.guard:
+                    case Some(ge):
+                        push_expr(ge, info, base, ref out)
+                    case None:
+                        pass
+                push_block(ca.body, info, base, ref out)
+            out.push(")")
+        case StmtKind.Return(v):
+            out.push("Ret(")
+            match v:
+                case Some(ve):
+                    push_expr(ve, info, base, ref out)
+                case None:
+                    pass
+            out.push(")")
+        case StmtKind.Break:
+            out.push("Brk")
+        case StmtKind.Continue:
+            out.push("Cnt")
+        case StmtKind.Pass:
+            out.push("Pas")
+        case StmtKind.Assert(c, m):
+            out.push("Asrt(")
+            push_expr(c, info, base, ref out)
+            match m:
+                case Some(me):
+                    push_expr(me, info, base, ref out)
+                case None:
+                    pass
+            out.push(")")
+        case StmtKind.Prove(e):
+            out.push("Prv(")
+            push_expr(e, info, base, ref out)
+            out.push(")")
+        case StmtKind.Contract(k, e):
+            out.push("Ctr:" + k.keyword() + "(")
+            push_expr(e, info, base, ref out)
+            out.push(")")
+
+fn push_block(b: Block, info: ProgramInfo, base: int, ref out: [str]):
+    out.push("{")
+    for s in b.stmts:
+        push_stmt(s, info, base, ref out)
+    out.push("}")
+
+fn hash_expr_str(e: Expr, info: ProgramInfo) -> str:
+    var out: [str] = []
+    push_expr(e, info, e.span.lo, ref out)
+    return sha256.sha256_hex("|".join(out))[:24]
+
+fn hash_fn_ast(f: FnDecl, info: ProgramInfo) -> str:
+    let base = f.span.lo
+    var out: [str] = [f"fn:{f.name}"]
+    for loc in f.locals:
+        out.push(f"loc:{loc.name}:{canon_ty(loc.ty, info)}:{loc.par_level}")
+    for pl in f.param_locals:
+        out.push(f"pl:{pl}")
+    match f.result_local:
+        case Some(rl):
+            out.push(f"rl:{rl}")
+        case None:
+            pass
+    for r in f.requires:
+        out.push("REQ")
+        push_expr(r, info, base, ref out)
+    for en in f.ensures:
+        out.push("ENS")
+        push_expr(en, info, base, ref out)
+    for dc in f.decreases:
+        out.push("DEC")
+        push_expr(dc, info, base, ref out)
+    push_block(f.body, info, base, ref out)
+    return sha256.sha256_hex("|".join(out))
+
+# Collect every checkable AST span/tag in `b` so a cached `proven` set can be
+# verified to correspond only to real check sites before being applied.
+fn collect_expr_sites(e: Expr, ref sites: {(int, int, int, int): bool}):
+    let sp = e.span
+    sites[key(sp, 0)] = true
+    match e.kind:
+        case ExprKind.Index(_, _):
+            sites[key(sp, TAG_INDEX)] = true
+        case ExprKind.Call(_, _) | ExprKind.MethodCall(_, _, _, _):
+            sites[key(sp, TAG_CONV)] = true
+        case _:
+            pass
+    for c in children(e):
+        collect_expr_sites(c, ref sites)
+
+fn collect_block_sites(b: Block, ref sites: {(int, int, int, int): bool}):
+    for s in b.stmts:
+        match s.kind:
+            case StmtKind.Assert(_, _):
+                sites[key(s.span, TAG_ASSERT)] = true
+            case StmtKind.Assign(_, Some(_), _):
+                sites[key(s.span, TAG_COMPOUND)] = true
+            case _:
+                pass
+        for e in stmt_exprs(s):
+            collect_expr_sites(e, ref sites)
+        for sb in stmt_blocks(s):
+            collect_block_sites(sb, ref sites)
+
+fn proven_sites_valid(proven: {(int, int, int, int): bool}, b: Block) -> bool:
+    if len(proven) == 0:
+        return true
+    var sites: {(int, int, int, int): bool} = {}
+    collect_block_sites(b, ref sites)
+    for k in proven.keys():
+        if k not in sites:
+            return false
+    return true
+
+fn const_val_key(v: ConstVal) -> str:
+    match v:
+        case ConstVal.Int(n):
+            return f"i:{n}"
+        case ConstVal.UInt(n):
+            return f"u:{n}"
+        case ConstVal.Float(x):
+            return f"f:{x.to_bits()}"
+        case ConstVal.Bool(b):
+            return "b:1" if b else "b:0"
+        case ConstVal.Str(s):
+            return f"s:{len(s)}:" + sha256.sha256_hex(s)[:16]
+
+fn build_iface_digest(
+    prog: Program,
+    info: ProgramInfo,
+    specs: [Option[FnSpec]],
+    fps: [[[[int]]]],
+    stops: [bool],
+    pure: [bool],
+    scc: [int],
+    is_rec: [bool],
+    compiler_ver: str
+) -> (str, [str]):
+    var parts: [str] = [compiler_ver, "pc-v2"]
+    for sid, s in enumerate(info.structs):
+        parts.push(f"S{sid}:{s.module}:{s.name}")
+        for fname, ft in s.fields:
+            parts.push(f"F:{fname}:{canon_ty(ft, info)}")
+        for df in s.defaults:
+            match df:
+                case Some(de):
+                    parts.push("DF:" + hash_expr_str(de, info))
+                case None:
+                    parts.push("DF:-")
+        for inv in s.invariants:
+            parts.push("I:" + hash_expr_str(inv, info))
+    for eid, e in enumerate(info.enums):
+        parts.push(f"E{eid}:{e.module}:{e.name}")
+        for v in e.variants:
+            parts.push("V:" + v.name)
+            for fname, ft in v.fields:
+                parts.push(f"VF:{fname}:{canon_ty(ft, info)}")
+    for c in info.consts:
+        parts.push(f"C:{c.module}:{c.name}:{canon_ty(c.ty, info)}:{const_val_key(c.value)}")
+    # Also hash every module const AST (captures folded array constants recursively)
+    for mi, m in enumerate(prog.modules):
+        if m.name == RT:
+            continue
+        for cd in m.consts:
+            parts.push(f"MC:{mi}:{cd.name}:" + hash_expr_str(cd.value, info))
+    var unfold_hashes: [str] = [""] * len(info.fns)
+    var fn_ast_by_id: [str] = [""] * len(info.fns)
+    for m in prog.modules:
+        if m.name == RT:
+            continue
+        for f in m.fns:
+            if 0 <= f.id < len(fn_ast_by_id):
+                match specs[f.id]:
+                    case Some(sp):
+                        if sp.body_expr.is_some() or sp.inline.is_some() or sp.used_in_spec:
+                            fn_ast_by_id[f.id] = hash_fn_ast(f, info)
+                    case None:
+                        pass
+    for id in 0..len(info.fns):
+        let sig = info.fns[id]
+        var pstr: [str] = []
+        for p in sig.params:
+            let rf = "ref " if p.by_ref else ""
+            var dfs = ""
+            match p.default:
+                case Some(de):
+                    dfs = "=" + hash_expr_str(de, info)
+                case None:
+                    pass
+            pstr.push(f"{rf}{p.name}:{canon_ty(p.ty, info)}{dfs}")
+        let stp = "1" if id < len(stops) and stops[id] else "0"
+        let pr = "1" if id < len(pure) and pure[id] else "0"
+        let sc = scc[id] if id < len(scc) else -1
+        let rc = "1" if id < len(is_rec) and is_rec[id] else "0"
+        parts.push(
+            f"FN:{id}:{sig.module}:{sig.name}("
+            + ",".join(pstr)
+            + f")->{canon_ty(sig.ret, info)}:{stp}:{pr}:{sc}:{rc}"
+        )
+        if id < len(fps):
+            var fpp: [str] = []
+            for pi, ps in enumerate(fps[id]):
+                if len(ps) > 0:
+                    var qs: [str] = []
+                    for path in ps:
+                        qs.push(".".join([f"{x}" for x in path]))
+                    fpp.push(f"{pi}=" + ",".join(qs))
+            if len(fpp) > 0:
+                parts.push("FP:" + ";".join(fpp))
+        match specs[id]:
+            case Some(sp):
+                let imp = "1" if sp.impure else "0"
+                let uis = "1" if sp.used_in_spec else "0"
+                let inl = "1" if sp.inline.is_some() else "0"
+                let be = "1" if sp.body_expr.is_some() else "0"
+                parts.push(f"SP:{imp}:{uis}:{inl}:{be}")
+                for r in sp.requires:
+                    parts.push("REQ:" + hash_expr_str(r, info))
+                for en in sp.ensures:
+                    parts.push("ENS:" + hash_expr_str(en, info))
+                for dc in sp.decreases:
+                    parts.push("DEC:" + hash_expr_str(dc, info))
+                if sp.used_in_spec:
+                    parts.push("USB:" + fn_ast_by_id[id])
+                if sp.body_expr.is_some() or sp.inline.is_some() or sp.used_in_spec:
+                    unfold_hashes[id] = fn_ast_by_id[id]
+            case None:
+                pass
+    return (sha256.sha256_hex("\n".join(parts)), unfold_hashes)
+
+fn fn_cache_key(
+    iface_digest: str,
+    unfold_hashes: [str],
+    g: rules.Graph,
+    info: ProgramInfo,
+    sm: SourceMap,
+    f: FnDecl,
+    is_test: bool,
+    must_prove: bool,
+    in_spec: bool,
+    rule: str
+) -> str:
+    let file_path = sm.file(f.span.file).path if sm.has_file(f.span.file) else ""
+    let is_ordinary = not is_test and f.rule.is_none()
+    var sc = rules.Scan(calls=[], effects=[], stops=false)
+    for r in f.requires:
+        rules.scan_expr(r, info, ref sc)
+    for en in f.ensures:
+        rules.scan_expr(en, info, ref sc)
+    for dc in f.decreases:
+        rules.scan_expr(dc, info, ref sc)
+    var roots: [int] = sc.calls
+    if is_ordinary and 0 <= f.id < len(g.calls):
+        roots.push(f.id)
+    else:
+        # Tests and RULES.br rules carry placeholder id=0; always scan their body explicitly.
+        rules.scan_block(f.body, info, ref sc)
+        roots = sc.calls
+    let reached = rules.reach(g, roots)
+    var deps: [str] = []
+    for cid in reached:
+        if 0 <= cid < len(unfold_hashes) and unfold_hashes[cid] != "":
+            deps.push(f"{cid}:{unfold_hashes[cid]}")
+    var sig_s = "test"
+    if is_ordinary and 0 <= f.id < len(info.fns):
+        let sig = info.fns[f.id]
+        sig_s = (
+            f"id={f.id}:m={sig.module}:"
+            + ",".join([canon_ty(p.ty, info) for p in sig.params])
+            + "->"
+            + canon_ty(sig.ret, info)
+        )
+    let flags = (
+        ("1" if is_test else "0")
+        + ("1" if must_prove else "0")
+        + ("1" if in_spec else "0")
+        + ("1" if f.rule.is_some() else "0")
+    )
+    let ast_hash = hash_fn_ast(f, info)
+    return sha256.sha256_hex(
+        iface_digest
+        + "|"
+        + f.name
+        + "|"
+        + sig_s
+        + "|"
+        + file_path
+        + "|"
+        + flags
+        + "|"
+        + rule
+        + "|"
+        + ",".join(deps)
+        + "|"
+        + ast_hash
+    )
+
 # `must_prove`: a runtime check the prover can't remove is an error (E0607),
 # outside `test` blocks (`[check] proven = true`).
 # `rules`: for each function, the rule that covers it ("" if none): nothing in
@@ -222,8 +966,11 @@ fn verify_program(
     info: ProgramInfo,
     sm: SourceMap,
     must_prove: bool,
-    rules: [str],
-    stops: [bool]
+    rules_cov: [str],
+    stops: [bool],
+    cache_dir: str,
+    compiler_ver: str,
+    max_errors: int
 ) -> Report:
     let (spec_impure, used_in_spec, used_in_spec_strict) = compute_spec_meta(prog, info)
     var specs: [Option[FnSpec]] = [None] * len(info.fns)
@@ -264,7 +1011,7 @@ fn verify_program(
         fns.extend(m.tests)
         tests.extend([false] * len(m.fns))
         for f in m.fns:
-            covers.push(rules[f.id] if 0 <= f.id < len(rules) and m.name != PRELUDE else "")
+            covers.push(rules_cov[f.id] if 0 <= f.id < len(rules_cov) and m.name != PRELUDE else "")
             let sp = (
                 0 <= f.id < len(used_in_spec_strict)
                 and used_in_spec_strict[f.id]
@@ -283,27 +1030,231 @@ fn verify_program(
                     covers.push("")
     let fps = footprints(prog, info)
     let pure = pure_fns(prog, info)
-    let done = par [
-        verify_fn(
+    let n_fns = len(fns)
+    let empty_res = FnResult(
+        name="",
+        diags=[],
+        remaining=[],
+        kept=[],
+        always=[],
+        gave_up=[],
+        proven={},
+        time=0.0,
+        work=0,
+        weight=0,
+        atoms=0
+    )
+    var done: [FnResult] = [empty_res] * n_fns
+    var did_run: [bool] = [false] * n_fns
+    var cache_keys: [str] = [""] * n_fns
+    var miss_idx: [int] = []
+    var cached_fns = 0
+    var verified_fns = 0
+    let main_path = (
+        sm.file(prog.modules[prog.main_module].file).path
+        if len(prog.modules) > 0 and sm.has_file(prog.modules[prog.main_module].file)
+        else ""
+    )
+    var pc = proofcache.load(cache_dir, main_path)
+    let use_cache = pc.path != ""
+    if use_cache:
+        let (iface_digest, unfold_hashes) = build_iface_digest(
+            prog,
             info,
             specs,
             fps,
-            sm,
-            fns[i],
-            tests[i],
-            (must_prove and not tests[i]) or covers[i] != "" or in_specs[i],
-            in_specs[i],
-            covers[i],
             stops,
             pure,
             scc,
-            is_rec
+            is_rec,
+            compiler_ver
         )
-        for i in 0..len(fns)
-    ]
+        let cg = rules.graph(prog, info)
+        let computed_keys = par [
+            ""
+            if fns[i].is_extern
+            else fn_cache_key(
+                iface_digest,
+                unfold_hashes,
+                cg,
+                info,
+                sm,
+                fns[i],
+                tests[i],
+                (must_prove and not tests[i]) or covers[i] != "" or in_specs[i],
+                in_specs[i],
+                covers[i]
+            )
+            for i in 0..n_fns
+        ]
+        for i in 0..n_fns:
+            let f = fns[i]
+            if f.is_extern:
+                done[i] = FnResult(
+                    name=f.name,
+                    diags=[],
+                    remaining=[],
+                    kept=[],
+                    always=[],
+                    gave_up=[],
+                    proven={},
+                    time=0.0,
+                    work=0,
+                    weight=0,
+                    atoms=0
+                )
+                continue
+            let ck = computed_keys[i]
+            cache_keys[i] = ck
+            let max_rel = max(0, f.span.to(f.body.span).hi - f.span.lo)
+            match proofcache.lookup(pc, ck, max_rel):
+                case Some(cf):
+                    let file = f.span.file
+                    let base = f.span.lo
+                    let restored_proven = proofcache.from_rel_proven(cf.proven, file, base)
+                    if proven_sites_valid(restored_proven, f.body):
+                        done[i] = FnResult(
+                            name=f.name,
+                            diags=[],
+                            remaining=proofcache.from_rel_spans(cf.remaining, file, base),
+                            kept=proofcache.from_rel_spans(cf.kept, file, base),
+                            always=proofcache.from_rel_spans(cf.always, file, base),
+                            gave_up=proofcache.from_rel_spans(cf.gave_up, file, base),
+                            proven=restored_proven,
+                            time=0.0,
+                            work=0,
+                            weight=0,
+                            atoms=0
+                        )
+                        cached_fns += 1
+                    else:
+                        miss_idx.push(i)
+                case None:
+                    miss_idx.push(i)
+    else:
+        for i in 0..n_fns:
+            miss_idx.push(i)
+    var truncated = false
+    var err_count = 0
+    for d in spec_diags:
+        if d.is_error():
+            err_count += 1
+    if max_errors > 0 and err_count >= max_errors:
+        truncated = len(miss_idx) > 0
+    elif max_errors <= 0:
+        let miss_res = par [
+            verify_fn(
+                info,
+                specs,
+                fps,
+                sm,
+                fns[miss_idx[k]],
+                tests[miss_idx[k]],
+                (must_prove and not tests[miss_idx[k]])
+                or covers[miss_idx[k]] != ""
+                or in_specs[miss_idx[k]],
+                in_specs[miss_idx[k]],
+                covers[miss_idx[k]],
+                stops,
+                pure,
+                scc,
+                is_rec
+            )
+            for k in 0..len(miss_idx)
+        ]
+        for k in 0..len(miss_idx):
+            let idx = miss_idx[k]
+            done[idx] = miss_res[k]
+            did_run[idx] = true
+            verified_fns += 1
+    else:
+        # bounded-error loop: verify in small batches and stop once max_errors is reached
+        let batch_sz = 1 if max_errors == 1 else min(os.cpu_count(), 8)
+        var pos = 0
+        while pos < len(miss_idx):
+            if err_count >= max_errors:
+                truncated = true
+                break
+            let end = min(pos + batch_sz, len(miss_idx))
+            let b_res = par [
+                verify_fn(
+                    info,
+                    specs,
+                    fps,
+                    sm,
+                    fns[miss_idx[pos + k]],
+                    tests[miss_idx[pos + k]],
+                    (must_prove and not tests[miss_idx[pos + k]])
+                    or covers[miss_idx[pos + k]] != ""
+                    or in_specs[miss_idx[pos + k]],
+                    in_specs[miss_idx[pos + k]],
+                    covers[miss_idx[pos + k]],
+                    stops,
+                    pure,
+                    scc,
+                    is_rec
+                )
+                for k in 0..(end - pos)
+            ]
+            for k in 0..(end - pos):
+                let idx = miss_idx[pos + k]
+                done[idx] = b_res[k]
+                did_run[idx] = true
+                verified_fns += 1
+                for d in b_res[k].diags:
+                    if d.is_error():
+                        err_count += 1
+            pos = end
+    if use_cache:
+        for k in 0..len(miss_idx):
+            let idx = miss_idx[k]
+            if not did_run[idx]:
+                continue
+            let r = done[idx]
+            let ck = cache_keys[idx]
+            if ck == "" or len(r.diags) > 0:
+                continue
+            let f = fns[idx]
+            if f.is_extern or not sm.has_file(f.span.file):
+                continue
+            let file = f.span.file
+            let base = f.span.lo
+            let end_hi = f.span.to(f.body.span).hi
+            match (
+                proofcache.to_rel_proven(r.proven, file, base, end_hi),
+                proofcache.to_rel_spans(r.remaining, file, base, end_hi),
+                proofcache.to_rel_spans(r.kept, file, base, end_hi),
+                proofcache.to_rel_spans(r.always, file, base, end_hi),
+                proofcache.to_rel_spans(r.gave_up, file, base, end_hi)
+            ):
+                case (Some(rp), Some(rrem), Some(rk), Some(ralw), Some(rgu)):
+                    proofcache.store(
+                        ref pc,
+                        ck,
+                        proofcache.CachedFn(
+                            proven=rp,
+                            remaining=rrem,
+                            kept=rk,
+                            always=ralw,
+                            gave_up=rgu
+                        )
+                    )
+                case _:
+                    pass
+        proofcache.save(pc)
     # let go of the bodies, so rewriting them below doesn't copy them
     fns = []
-    var report = Report(diags=spec_diags, remaining=[], proven=0, kept=[], always=[], gave_up=[])
+    var report = Report(
+        diags=spec_diags,
+        remaining=[],
+        proven=0,
+        kept=[],
+        always=[],
+        gave_up=[],
+        cached_fns=cached_fns,
+        verified_fns=verified_fns,
+        truncated=truncated
+    )
     # `BRINE_TIMES=2`: the functions that take the prover long
     let slow_fns = getenv("BRINE_TIMES") == Some("2")
     var at = 0
@@ -435,6 +1386,10 @@ fn verify_fn(
     v.fold_limited()
     if v.given_up > 0:
         v.diags.push(v.w0005(f.name_span))
+    if rule != "":
+        for di in 0..len(v.diags):
+            if v.diags[di].rule_id == "":
+                v.diags[di] = v.diags[di].with_rule(rule)
     var proven: {(int, int, int, int): bool} = {}
     for p in v.proven.keys():
         if p not in v.failed:
@@ -3097,6 +4052,19 @@ struct Vf:
         ).label(span, "this stops the program whenever it runs")
         let (named, why) = self.explain(shown)
         let vals = self.show_vals(named)
+        var e614_ws: [(str, str)] = []
+        for nm, l in named:
+            let (lo, hi) = self.bounds(l)
+            if lo.is_some() and lo == hi:
+                e614_ws.push((nm, f"{lo.unwrap()}"))
+            else:
+                match l.is_const():
+                    case Some(k):
+                        e614_ws.push((nm, f"{k}"))
+                    case None:
+                        pass
+        if len(e614_ws) > 0:
+            d = d.with_witness(e614_ws)
         if vals != "":
             d = d.note("here " + vals)
         if goal == F.False:
@@ -3482,35 +4450,44 @@ struct Vf:
 
     # Values of the goal's names that satisfy every known fact but not the
     # goal, when the prover can find some: either the code is wrong for them,
-    # or it needs a fact that rules them out.
-    fn values_note(self, facts: [F], goal: F) -> Option[str]:
-        let m = counterexample(facts, goal, self.ranges)?
-        var ga = AtomSet.new()
-        goal.atoms(ref ga)
-        # the newest value of each name: older ones (before a loop changed
-        # the variable) would read as the same name
-        var newest: {str: int} = {}
-        for a in ga.xs:
-            let n = self.atom_name(a)
-            if a != ATOM_UNKNOWN and n != "?" and a > newest.get(n).unwrap_or(-1):
-                newest[n] = a
-        var out: [str] = []
-        for a2 in ga.xs:
-            let n2 = self.atom_name(a2)
-            if newest.get(n2) != Some(a2) or a2 in self.flt_cmps or a2 in self.ins:
-                continue
-            match m.ints.get(a2):
-                case Some(v):
-                    out.push(f"{n2} = {v}")
-                case None:
-                    match m.bools.get(a2):
-                        case Some(b):
-                            out.push(n2 + " = " + ("true" if b else "false"))
+    # or it needs a fact that rules them out. Returns both the human note and
+    # structured `(name, json_value)` pairs for `--json`.
+    fn values_witness(self, facts: [F], goal: F) -> (Option[str], [(str, str)]):
+        var m_opt = counterexample(facts, goal, self.ranges)
+        match m_opt:
+            case None:
+                return (None, [])
+            case Some(m):
+                var ga = AtomSet.new()
+                goal.atoms(ref ga)
+                # the newest value of each name: older ones (before a loop changed
+                # the variable) would read as the same name
+                var newest: {str: int} = {}
+                for a in ga.xs:
+                    let n = self.atom_name(a)
+                    if a != ATOM_UNKNOWN and n != "?" and a > newest.get(n).unwrap_or(-1):
+                        newest[n] = a
+                var out: [str] = []
+                var ws: [(str, str)] = []
+                for a2 in ga.xs:
+                    let n2 = self.atom_name(a2)
+                    if newest.get(n2) != Some(a2) or a2 in self.flt_cmps or a2 in self.ins:
+                        continue
+                    match m.ints.get(a2):
+                        case Some(v):
+                            out.push(f"{n2} = {v}")
+                            ws.push((n2, f"{v}"))
                         case None:
-                            pass
-        if len(out) == 0:
-            return None
-        return Some("values the prover can't rule out: " + ", ".join(out))
+                            match m.bools.get(a2):
+                                case Some(b):
+                                    let bs = "true" if b else "false"
+                                    out.push(n2 + " = " + bs)
+                                    ws.push((n2, bs))
+                                case None:
+                                    pass
+                if len(out) == 0:
+                    return (None, [])
+                return (Some("values the prover can't rule out: " + ", ".join(out)), ws)
 
     fn fail(ref self, d0: Diag, goal: F):
         let renamed = self.unclash(goal)
@@ -3561,12 +4538,126 @@ struct Vf:
                         pass
         return out
 
+    fn val_witness_pairs(self, names: [str], vs: [V]) -> [(str, str)]:
+        var ws: [(str, str)] = []
+        var seen: {str: bool} = {}
+        for i in 0..min(len(names), len(vs)):
+            let nm = names[i]
+            if nm == "" or nm in seen:
+                continue
+            match vs[i]:
+                case V.Int(l):
+                    let (lo, hi) = self.bounds(l)
+                    if lo.is_some() and lo == hi:
+                        seen[nm] = true
+                        ws.push((nm, f"{lo.unwrap()}"))
+                    else:
+                        match l.is_const():
+                            case Some(k):
+                                seen[nm] = true
+                                ws.push((nm, f"{k}"))
+                            case None:
+                                pass
+                case V.Bool(F.True):
+                    seen[nm] = true
+                    ws.push((nm, "true"))
+                case V.Bool(F.False):
+                    seen[nm] = true
+                    ws.push((nm, "false"))
+                case V.Arr(_, ll):
+                    let ln_key = f"len({nm})"
+                    let (lo, hi) = self.bounds(ll)
+                    if lo.is_some() and lo == hi:
+                        seen[ln_key] = true
+                        ws.push((ln_key, f"{lo.unwrap()}"))
+                    else:
+                        match ll.is_const():
+                            case Some(k):
+                                seen[ln_key] = true
+                                ws.push((ln_key, f"{k}"))
+                            case None:
+                                pass
+                case V.Str(ll, _):
+                    let ln_key = f"len({nm})"
+                    let (lo, hi) = self.bounds(ll)
+                    if lo.is_some() and lo == hi:
+                        seen[ln_key] = true
+                        ws.push((ln_key, f"{lo.unwrap()}"))
+                    else:
+                        match ll.is_const():
+                            case Some(k):
+                                seen[ln_key] = true
+                                ws.push((ln_key, f"{k}"))
+                            case None:
+                                pass
+                case _:
+                    pass
+        return ws
+
     fn fail_named(ref self, d0: Diag, goal: F):
         var d = d0
         # the proof just tried stopped at a limit of the function
         let limited = self.limited
         if goal == F.False:
             d = d.note("with the values used here, this is always false")
+            if self.live and not limited and len(d.witness) == 0:
+                var all0 = self.st.facts
+                all0.extend(self.defs)
+                let m_opt = counterexample(all0, F.False, self.ranges)
+                var ws0: [(str, str)] = []
+                var seen0: {str: bool} = {}
+                for id in self.st.env.keys():
+                    let ln = self.shown_local(id)
+                    if ln == "" or ln in seen0:
+                        continue
+                    match self.st.env[id]:
+                        case V.Int(l):
+                            let (lo, hi) = self.bounds(l)
+                            if lo.is_some() and lo == hi:
+                                seen0[ln] = true
+                                ws0.push((ln, f"{lo.unwrap()}"))
+                            elif len(l.t) == 0:
+                                seen0[ln] = true
+                                ws0.push((ln, f"{l.c}"))
+                            elif len(l.t) == 1 and l.c == 0 and l.t[0].1 == i128(1):
+                                match m_opt:
+                                    case Some(m0):
+                                        match m0.ints.get(l.t[0].0):
+                                            case Some(v):
+                                                seen0[ln] = true
+                                                ws0.push((ln, f"{v}"))
+                                            case None:
+                                                pass
+                                    case None:
+                                        pass
+                        case V.Bool(F.True):
+                            seen0[ln] = true
+                            ws0.push((ln, "true"))
+                        case V.Bool(F.False):
+                            seen0[ln] = true
+                            ws0.push((ln, "false"))
+                        case V.Arr(_, ll):
+                            let lk = f"len({ln})"
+                            if lk not in seen0:
+                                match ll.is_const():
+                                    case Some(k):
+                                        seen0[lk] = true
+                                        ws0.push((lk, f"{k}"))
+                                    case None:
+                                        pass
+                        case V.Str(ll, _):
+                            let lk = f"len({ln})"
+                            if lk not in seen0:
+                                match ll.is_const():
+                                    case Some(k):
+                                        seen0[lk] = true
+                                        ws0.push((lk, f"{k}"))
+                                    case None:
+                                        pass
+                        case _:
+                            pass
+                if len(ws0) > 0:
+                    d = d.with_witness(ws0)
         else:
             # of a conjunction, show the parts that aren't proven
             var open = goal
@@ -3608,9 +4699,10 @@ struct Vf:
                 let room = max(WORK_MAX - self.work, PAST_MAX)
                 let gave_up = prove_capped(all, goal, self.ranges, ref w, room) == GAVE_UP
                 if not gave_up:
-                    match self.values_note(all, open):
+                    let (wnote, ws) = self.values_witness(all, open)
+                    match wnote:
                         case Some(n):
-                            d = d.note(cap_note(n))
+                            d = d.note(cap_note(n)).with_witness(ws)
                         case None:
                             pass
                     var ga = AtomSet.new()
@@ -9908,6 +11000,8 @@ struct Vf:
                         let (ok, f) = self.prove_spec_in(pre_env, r, F.True)
                         if not ok:
                             req_ok = false
+                            let pnames = [p.name for p in sig.params]
+                            let arg_ws = self.val_witness_pairs(pnames, vals)
                             let d = (
                                 diag.error("E0601", f"cannot prove the precondition of `{sp.name}`")
                                 .label(
@@ -9917,6 +11011,7 @@ struct Vf:
                                     + "`"
                                 )
                                 .label(r.span, "precondition declared here")
+                                .with_witness(arg_ws)
                                 .with_help(
                                     "check the arguments with an `if` before the call (the prover follows it) and handle the other values, add an `assert` to check it at runtime, or add a `requires` to this function so its callers must prove it"
                                 )

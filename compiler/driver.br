@@ -47,6 +47,8 @@ struct Frontend:
     report: Option[Report]
     # what RULES.br promises, once the program is checked
     rules: Option[Rules]
+    # true if diagnostics were capped by `--fail-fast` or `--max-errors`
+    truncated: bool
 
     fn has_errors(self) -> bool:
         return any(d.is_error() for d in self.diags)
@@ -258,7 +260,7 @@ fn parse_found(f: Found) -> (Module, [Diag]):
             )
 
 fn load(entry: str, ref sm: SourceMap, ref diags: [Diag]) -> Option[Program]:
-    return load_from(entry, on_disk(), ref sm, ref diags)
+    return load_from(entry, on_disk(), true, ref sm, ref diags)
 
 # The rules that apply to a program.
 struct RulesAt:
@@ -363,7 +365,13 @@ fn has_file_exact(d: str, name: str) -> bool:
 fn has_rules(d: str) -> bool:
     return has_file_exact(d, rules.FILE) or has_file_exact(d, rules.LOCK)
 
-fn load_from(entry: str, at: Source, ref sm: SourceMap, ref diags: [Diag]) -> Option[Program]:
+fn load_from(
+    entry: str,
+    at: Source,
+    need_rt: bool,
+    ref sm: SourceMap,
+    ref diags: [Diag]
+) -> Option[Program]:
     var root = dir_of(entry)
     if root == "":
         root = "."
@@ -522,7 +530,7 @@ fn load_from(entry: str, at: Source, ref sm: SourceMap, ref diags: [Diag]) -> Op
         diags.extend(pd)
         prog.modules.push(pm)
         prog.import_targets.push([])
-    if RT not in by_name:
+    if need_rt and RT not in by_name:
         let f = sm.add("<runtime>", RT_SRC)
         let (pm, pd) = parse_module(RT_SRC, f, RT)
         diags.extend(pd)
@@ -594,6 +602,12 @@ struct FrontOpts:
     # rule changes nobody approved are errors (E0613), not warnings: release
     # builds, CI and `brine rules`
     strict_rules: bool
+    # load and check runtime/rt.br (needed for codegen/lowering, skipped by `check`)
+    need_rt: bool
+    # directory for incremental per-function proof cache ("" disables caching)
+    cache_dir: str
+    # stop after reporting this many errors (0 = unlimited)
+    max_errors: int
 
 # Running in CI: `CI` is set to anything but "", "0" or "false" (GitHub
 # Actions, GitLab, CircleCI, Travis and Buildkite all set `CI=true`).
@@ -635,14 +649,38 @@ fn phase_time(t0: float, what: str) -> float:
 fn frontend(entry: str, opts: FrontOpts) -> Frontend:
     return frontend_at(entry, opts, on_disk())
 
+fn cap_diags(ds: [Diag], max_errors: int) -> ([Diag], bool):
+    if max_errors <= 0:
+        return (ds, false)
+    var out: [Diag] = []
+    var errs = 0
+    var truncated = false
+    for d in ds:
+        if d.is_error():
+            if errs >= max_errors:
+                truncated = true
+                continue
+            errs += 1
+        out.push(d)
+    return (out, truncated)
+
 fn frontend_at(entry: str, opts: FrontOpts, at: Source) -> Frontend:
     var sm = SourceMap.new()
     var diags: [Diag] = []
     var t = clock()
-    let loaded = load_from(entry, at, ref sm, ref diags)
+    let loaded = load_from(entry, at, opts.need_rt, ref sm, ref diags)
     t = phase_time(t, "parse")
     if loaded.is_none() or has_errors(diags):
-        return Frontend(sm=sm, diags=diags, prog=loaded, info=None, report=None, rules=None)
+        let (capped, trunc) = cap_diags(diags, opts.max_errors)
+        return Frontend(
+            sm=sm,
+            diags=capped,
+            prog=loaded,
+            info=None,
+            report=None,
+            rules=None,
+            truncated=trunc
+        )
     var prog = loaded.unwrap()
     var ck = new_checker()
     ck.typed = opts.typed
@@ -706,19 +744,46 @@ fn frontend_at(entry: str, opts: FrontOpts, at: Source) -> Frontend:
         stops = r.stops
         rl = Some(r)
     var report: Option[Report] = None
+    var verify_trunc = false
     if opts.verify and not has_errors(diags):
-        let r = verify.verify_program(ref prog, info, sm, opts.proven, covered, stops)
+        let r = verify.verify_program(
+            ref prog,
+            info,
+            sm,
+            opts.proven,
+            covered,
+            stops,
+            opts.cache_dir,
+            VERSION,
+            opts.max_errors
+        )
         diags.extend(r.diags)
+        verify_trunc = r.truncated
         report = Some(r)
         t = phase_time(t, "verify")
     # after verifying, so a rule problem doesn't hide what the prover found
     match rl:
         case Some(r):
             diags.extend(r.diags)
+            if r.present and len(r.rules) > 0:
+                let probs = rules.problems(r, diags)
+                for ri in 0..len(r.rules):
+                    for di in probs[ri]:
+                        if diags[di].rule_id == "":
+                            diags[di] = diags[di].with_rule(r.rules[ri].name)
         case None:
             pass
     sort_diags(ref diags)
-    return Frontend(sm=sm, diags=diags, prog=Some(prog), info=Some(info), report=report, rules=rl)
+    let (capped, cap_trunc) = cap_diags(diags, opts.max_errors)
+    return Frontend(
+        sm=sm,
+        diags=capped,
+        prog=Some(prog),
+        info=Some(info),
+        report=report,
+        rules=rl,
+        truncated=verify_trunc or cap_trunc
+    )
 
 # Deterministic order: by file, then position, then code (stable).
 fn sort_diags(ref ds: [Diag]):
