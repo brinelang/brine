@@ -100,11 +100,13 @@ struct QBinder:
     # Some((content_id, elem_ty)) when iterating elements of an array
     arr_elem: Option[(int, Ty)]
 
-# A known universally quantified fact: `forall binders: body` under snapshot `env`.
+# A known universally quantified fact: `forall binders: body` under snapshot `env`
+# and entry-state snapshot `old_env` (for `old(...)` inside quantified postconditions).
 struct QFact:
     binders: [QBinder]
     body: Expr
     env: {int: V}
+    old_env: Option[{int: V}]
     guard: F
     # array content ids referenced in `env` for targeted instantiation
     contents: [int]
@@ -995,6 +997,7 @@ fn verify_program(
                     )
                 )
     let (scc, is_rec) = compute_sccs(prog, info)
+    let spec_scc = compute_spec_sccs(prog, info)
     var spec_diags: [Diag] = []
     check_impure_specs(prog, info, spec_impure, ref spec_diags)
     # functions are proven independently, so in parallel; the results are
@@ -1158,7 +1161,8 @@ fn verify_program(
                 stops,
                 pure,
                 scc,
-                is_rec
+                is_rec,
+                spec_scc
             )
             for k in 0..len(miss_idx)
         ]
@@ -1192,7 +1196,8 @@ fn verify_program(
                     stops,
                     pure,
                     scc,
-                    is_rec
+                    is_rec,
+                    spec_scc
                 )
                 for k in 0..(end - pos)
             ]
@@ -1356,7 +1361,8 @@ fn verify_fn(
     stops: [bool],
     pure: [bool],
     scc: [int],
-    is_rec: [bool]
+    is_rec: [bool],
+    spec_scc: [int]
 ) -> FnResult:
     let t0 = clock()
     if f.is_extern:
@@ -1373,7 +1379,7 @@ fn verify_fn(
             weight=0,
             atoms=0
         )
-    var v = new_vf(info, specs, fps, sm, f, scc, is_rec)
+    var v = new_vf(info, specs, fps, sm, f, scc, is_rec, spec_scc)
     v.test = test
     v.must_prove = must_prove
     v.in_spec = in_spec
@@ -2082,6 +2088,69 @@ fn compute_sccs(prog: Program, info: ProgramInfo) -> ([int], [bool]):
             is_rec[i] = true
     return (scc, is_rec)
 
+# SCCs over the combined body + contract (`requires`/`ensures`) call graph,
+# preventing direct and mutual circular postcondition assumptions.
+fn compute_spec_sccs(prog: Program, info: ProgramInfo) -> [int]:
+    let n = len(info.fns)
+    var fwd: [[int]] = [[] for _ in 0..n]
+    var rev: [[int]] = [[] for _ in 0..n]
+    for m in prog.modules:
+        if m.name == RT:
+            continue
+        for f in m.fns:
+            if f.is_extern or f.id < 0 or f.id >= n:
+                continue
+            var cs: [int] = []
+            scan_calls_block(f.body, ref cs)
+            for r in f.requires:
+                scan_calls_expr(r, ref cs)
+            for en in f.ensures:
+                scan_calls_expr(en, ref cs)
+            for c in cs:
+                if 0 <= c < n:
+                    fwd[f.id].push(c)
+                    rev[c].push(f.id)
+    var vis = [false] * n
+    var order: [int] = []
+    for start in 0..n:
+        if vis[start]:
+            continue
+        var stk: [(int, int)] = [(start, 0)]
+        vis[start] = true
+        while len(stk) > 0:
+            let top = len(stk) - 1
+            let u = stk[top].0
+            let ei = stk[top].1
+            if ei < len(fwd[u]):
+                stk[top] = (u, ei + 1)
+                let w = fwd[u][ei]
+                if not vis[w]:
+                    vis[w] = true
+                    stk.push((w, 0))
+            else:
+                stk.pop()
+                order.push(u)
+    var scc = [-1] * n
+    var cid = 0
+    var oi = len(order)
+    while oi > 0:
+        oi -= 1
+        let root = order[oi]
+        if scc[root] >= 0:
+            continue
+        var q = [root]
+        scc[root] = cid
+        var qi = 0
+        while qi < len(q):
+            let u = q[qi]
+            qi += 1
+            for w in rev[u]:
+                if scc[w] < 0:
+                    scc[w] = cid
+                    q.push(w)
+        cid += 1
+    return scc
+
 # ------------------------------------------------------------ pure spec helpers
 fn is_prelude_try_fn(info: ProgramInfo, id: int) -> bool:
     if id < 0 or id >= len(info.fns):
@@ -2527,6 +2596,7 @@ fn common_qfacts(a: [QFact], b: [QFact]) -> [QFact]:
             and a[i].guard == b[i].guard
             and a[i].contents == b[i].contents
             and a[i].env == b[i].env
+            and a[i].old_env == b[i].old_env
         ):
             out.push(a[i])
         else:
@@ -2786,7 +2856,8 @@ fn new_vf(
     sm: SourceMap,
     f: FnDecl,
     scc: [int],
-    is_rec: [bool]
+    is_rec: [bool],
+    spec_scc: [int]
 ) -> Vf:
     return Vf(
         info=info,
@@ -2831,6 +2902,8 @@ fn new_vf(
         in_spec=false,
         scc=scc,
         is_rec=is_rec,
+        spec_scc=spec_scc,
+        ensures_stack=[],
         diags=[],
         own_self=-1,
         own_sid=-1,
@@ -2993,6 +3066,9 @@ struct Vf:
     # call-graph SCC id per function and whether it is in a recursion cycle
     scc: [int]
     is_rec: [bool]
+    # combined body+contract SCC id per function, plus active postconditions being checked/assumed
+    spec_scc: [int]
+    ensures_stack: [int]
     diags: [Diag]
     # in a method of a struct with an `invariant`: the `self` local, the
     # struct, and whether `self` is `ref`. `self` may break the invariant
@@ -5257,7 +5333,10 @@ struct Vf:
                                     env[b0.local_id] = self.sel(ac, t, ety)
                                 case None:
                                     env[b0.local_id] = V.Int(t)
+                            let saved_old = self.old_env
+                            self.old_env = qf.old_env
                             let p = self.spec_cond_in(env, qf.body)
+                            self.old_env = saved_old
                             self.emit_guarded(extra, cond, p, ref extra_facts)
                     case _:
                         pass
@@ -5285,7 +5364,9 @@ struct Vf:
                                 case None:
                                     env1[b0.local_id] = V.Int(t1)
                             let saved_alt = self.alt_env
+                            let saved_old = self.old_env
                             self.alt_env = Some(env1)
+                            self.old_env = qf.old_env
                             let b1_opt = self.quant_bounds(b1.iter_expr)
                             self.alt_env = saved_alt
                             match b1_opt:
@@ -5312,6 +5393,7 @@ struct Vf:
                                         self.emit_guarded(extra, cond, p, ref extra_facts)
                                 case None:
                                     pass
+                            self.old_env = saved_old
                     case _:
                         pass
         self.skolems = self.skolems[:saved_sk]
@@ -5507,7 +5589,14 @@ struct Vf:
                         let snap = self.cur_env_snapshot()
                         let cs = collect_env_contents(snap)
                         self.st.qfacts.push(
-                            QFact(binders=binders, body=cur, env=snap, guard=guard, contents=cs)
+                            QFact(
+                                binders=binders,
+                                body=cur,
+                                env=snap,
+                                old_env=self.old_env,
+                                guard=guard,
+                                contents=cs
+                            )
                         )
                         # If tiny constant range for a 1-binder forall, also ground concrete facts
                         if len(binders) == 1 and guard == F.True:
@@ -5884,6 +5973,9 @@ struct Vf:
                 pass
         let saved_old = self.old_env
         self.old_env = Some(self.entry_env)
+        let pushed_id = not self.test and not self.in_rule and self.fn_id >= 0
+        if pushed_id:
+            self.ensures_stack.push(self.fn_id)
         for e in ens:
             let (ok, f) = self.prove_spec(e, F.True)
             if not ok:
@@ -5900,6 +5992,8 @@ struct Vf:
                 )
                 self.fail(d, f)
             self.assume_spec(e)
+        if pushed_id:
+            self.ensures_stack.pop()
         self.old_env = saved_old
 
     # ------------------------------------------------------------ statements
@@ -7135,6 +7229,16 @@ struct Vf:
         for inv in invs:
             self.assume_spec(inv)
         self.narrow_looped(na, k)
+        # Check whether the loop condition mutates state; if so, termination
+        # measures must be evaluated before the guard runs so guard mutations
+        # (e.g. resetting the counter) are included in the full iteration step.
+        var cond_effs: [Eff] = []
+        effs_expr(cond, self.info, ref cond_effs)
+        let cond_mutates = len(cond_effs) > 0
+        var dec_before: [Lin] = []
+        var auto_decs: [(Expr, Lin, bool)] = []
+        if cond_mutates and len(decs) > 0:
+            dec_before = self.eval_decs(decs, span, "at the start of an iteration")
         let c = self.cond(cond)
         let head0 = self.take()
         if head0.is_none():
@@ -7145,20 +7249,19 @@ struct Vf:
         var b = head
         b.facts.push(c)
         self.put_at(Some(b), len(head.facts))
-        var dec_before: [Lin] = []
-        var auto_decs: [(Expr, Lin, bool)] = []
-        if len(decs) > 0:
-            dec_before = self.eval_decs(decs, span, "at the start of an iteration")
-        elif self.must_terminate:
-            var cands: [Expr] = []
-            cond_dec_cands(cond, ref cands)
-            for ce in cands:
-                match self.spec_lin(ce):
-                    case Some(m):
-                        if self.holds_q(F.True, F.ge(m)):
-                            auto_decs.push((ce, m, true))
-                    case None:
-                        pass
+        if not cond_mutates:
+            if len(decs) > 0:
+                dec_before = self.eval_decs(decs, span, "at the start of an iteration")
+            elif self.must_terminate:
+                var cands: [Expr] = []
+                cond_dec_cands(cond, ref cands)
+                for ce in cands:
+                    match self.spec_lin(ce):
+                        case Some(m):
+                            if self.holds_q(F.True, F.ge(m)):
+                                auto_decs.push((ce, m, true))
+                        case None:
+                            pass
         self.loops.push(
             LoopCx(
                 invs=invs,
@@ -11195,6 +11298,17 @@ struct Vf:
                     pass
         return self.fresh_val(ret, nm)
 
+    fn is_circular_ensures(self, id: int) -> bool:
+        if id in self.ensures_stack:
+            return true
+        if id < 0 or id >= len(self.spec_scc) or self.spec_scc[id] < 0:
+            return false
+        let cid = self.spec_scc[id]
+        for active in self.ensures_stack:
+            if 0 <= active < len(self.spec_scc) and self.spec_scc[active] == cid:
+                return true
+        return false
+
     fn eval_pure_call(ref self, id: int, vals: [V], e: Expr) -> V:
         let nm = self.name_of(e)
         if id < 0 or id >= len(self.specs):
@@ -11219,7 +11333,12 @@ struct Vf:
                                 req_ok = false
                                 break
                         self.unfold_depth -= 1
-                if req_ok and self.unfold_depth < 4:
+                # Require proof of the callee's preconditions before unfolding OR
+                # using specification-call congruence (`f(x) == f(x)`).
+                if not req_ok:
+                    return self.fresh_val(e.ty, nm)
+                let circular = self.is_circular_ensures(id)
+                if not circular and self.unfold_depth < 4:
                     match sp.body_expr:
                         case Some(be):
                             self.unfold_depth += 1
@@ -11232,7 +11351,7 @@ struct Vf:
                         case None:
                             pass
                 let res = self.congruent_call_val(id, vals, e.ty, nm)
-                if req_ok and len(sp.ensures) > 0 and self.unfold_depth < 4:
+                if not circular and len(sp.ensures) > 0 and self.unfold_depth < 4:
                     var env = pre_env
                     match sp.result:
                         case Some(r):
@@ -11240,11 +11359,13 @@ struct Vf:
                         case None:
                             pass
                     self.unfold_depth += 1
+                    self.ensures_stack.push(id)
                     let saved_old = self.old_env
                     self.old_env = Some(pre_env)
                     for en in sp.ensures:
                         self.assume_spec_in(env, en)
                     self.old_env = saved_old
+                    self.ensures_stack.pop()
                     self.unfold_depth -= 1
                 return res
 
